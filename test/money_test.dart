@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:grid_vault/money.dart';
 
@@ -35,5 +36,18 @@ void main() {
         expect(availableRupiah(-1, [0]), isNull);
       },
     );
+
+    test('RupiahInputFormatter ignores values that overflow 64-bit int', () {
+      final formatter = RupiahInputFormatter();
+      const previous = TextEditingValue(
+        text: '1.000',
+        selection: TextSelection.collapsed(offset: 5),
+      );
+      const overflowInput = TextEditingValue(
+        text: '99999999999999999999',
+        selection: TextSelection.collapsed(offset: 20),
+      );
+      expect(formatter.formatEditUpdate(previous, overflowInput), previous);
+    });
   });
 }

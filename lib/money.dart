@@ -57,7 +57,9 @@ class RupiahInputFormatter extends TextInputFormatter {
         .replaceAll('.', '')
         .length;
     final digits = newValue.text.replaceAll('.', '');
-    final formatted = formatRupiah(int.parse(digits));
+    final parsed = int.tryParse(digits);
+    if (parsed == null) return oldValue;
+    final formatted = formatRupiah(parsed);
     var formattedCursor = 0;
     var digitsSeen = 0;
     while (formattedCursor < formatted.length &&

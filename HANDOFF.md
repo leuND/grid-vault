@@ -13,46 +13,49 @@
 
 - **Lab Bench** palette from the user's GSM Figma (`2 · Identity`): Lab Paper `#F2EFE6`, Graphite Ink `#1E2124`, Deep Indigo `#3F4A7A`, Fog Blue `#DCE3EA`, Field Olive `#5A6630`, Steel Grey `#6E737A`, Copper Trace `#B5703A` (no default purple).
 - Universal `SettingsPage` opened from `MyHomePage` top app bar (`Key('app-settings-button')`), containing:
-  - **Vault:** `Cycle & fixed commitments` (`CycleSettingsPage`), plus placeholder for `Cycle dates & H-1 rules`.
-  - **Grid:** Placeholders for `Google Calendar sync`, `Work hours & late-night mode`, and `Duration presets`.
+  - **Vault:** `Cycle & fixed commitments` (`CycleSettingsPage`), and `Cycle dates & H-1 rules` (`CycleDatesSettingsPage`).
+  - **Grid:** `Work hours & late-night mode` (`PlannerSettingsPage`), plus placeholders for `Google Calendar sync` and `Duration presets`.
 
-**Vault — Cycle Settings, spending fixes, and category classes**
+**Vault — Cycle Settings, cycle dates / H-1 / daily allowance, spending fixes, and category classes**
 
 - IDR whole-integer entry with Indonesian dot grouping (`lib/money.dart`).
+- Semi-monthly cycle dates & H-1 payout rule (`lib/cycle_dates.dart`): detects Cycle 1 / Cycle 2, treats payout day (`14th` or month-end) as H-1 (`1 dinner today`), and computes whole-Rupiah `Rp/day` (`dailyAllowanceRupiah`) shown in the hero card alongside cycle status.
 - `Set up this cycle` lives in `CycleSettingsPage` (`lib/settings_page.dart`), with editable **Default starting cycle funds**, **Use default for new cycle**, **Money available this cycle**, and **Fixed commitments**. Once saved, the onboarding prompt card hides from `VaultPage`.
-- SQLite schema v3 (`lib/cycle_store.dart`) adds `default_funds` on `cycle`, `kind` (`adjustable` vs `normal`) on `budget_categories`, and `deleteExpense(id)`.
+- SQLite schema v4 (`lib/cycle_store.dart`) adds `default_funds`, `cycle2_payout_day`, and `h1_rule_enabled` on `cycle`, `kind` (`adjustable` vs `normal`) on `budget_categories`, and `deleteExpense(id)`.
 - **Log spending** fixes: category dropdown stays enabled whenever saved categories exist (even after unsaved slider edits), and each logged expense row has a delete button (`deleteExpense`) that restores remaining balance.
 - **Adjust budgets** fixes: **Adjustable** (capped, independent slider + synced `Budget amount` `TextField`) vs **Normal** (no per-category cap, spends from remaining cycle money), plus a dedicated **Save budgets** button.
-- Cycle dates/ranges, H-1 payout rule, and automatic rollover are not implemented yet.
+- Automatic cycle rollover and Bank Jago Pocket / rebalancing guidance are not implemented yet.
 
-**Grid — Task entry, visibility, and week navigation**
+**Grid — Task entry, visibility, week navigation, and day timeboxing planner**
 
-- `TaskStore` (`lib/task_store.dart`) persists `GridTask` items (`fixedClass` with date + start time + duration, or `flexibleTask` with date + duration) in `grid_tasks.db`.
-- `GridDashboard` (`lib/grid_dashboard.dart`) has a tappable `Add a task` card (`_AddTaskSheet`), auto-jumps to newly saved task's date/week with a confirmation `SnackBar`, shows an **Upcoming** task list (future tasks after selected date with dates in subtitles), prev/next week arrows + task indicator dots in `Calendar`, a live `Today` preview card, and `_FullDaySchedulePage` synced with dashboard state.
-- Schedule generation (timeboxing, past-midnight allocation), duration estimates, and user-reviewed Google Calendar sync (`Main Schedule`, `College | Main`, `College | Sides`, `Research`) are not implemented yet.
+- `TaskStore` (`lib/task_store.dart`, `grid_tasks.db` v3) persists `GridTask` items (`fixedClass` or `flexibleTask`, plus `TaskCalendar` tag) and `PlannerSettings`, with `add`, `update`, `setDone`, and `delete`.
+- `buildDayPlan` (`lib/day_planner.dart`) deterministically locks fixed classes, fits flexible tasks into earliest open gaps with short transition breaks, and supports `allowPastMidnight` (`(+1d)` after 00:00) or `unscheduled` overflow.
+- `GridDashboard` (`lib/grid_dashboard.dart`) has a tappable `Add a task` card + tap-to-edit on any task row (`_AddTaskSheet` with `TaskCalendar` selector), **Upcoming** task list, prev/next week arrows + task dots, live `Today` preview, and `_FullDaySchedulePage` rendering chronological `HH:MM – HH:MM` blocks.
+- Duration estimates and user-reviewed Google Calendar sync (`Main Schedule`, `College | Main`, `College | Sides`, `Research`) are not wired to external APIs yet.
 
 ## Important files
 
 - Product reference: `docs/PROMPTS.md`
-- App shell & Vault UI: `lib/main.dart`, `lib/app_theme.dart`, `lib/settings_page.dart`
-- Vault logic: `lib/cycle_store.dart`, `lib/money.dart`
-- Grid UI & task store: `lib/grid_dashboard.dart`, `lib/task_store.dart`
-- Tests: `test/widget_test.dart`, `test/cycle_store_test.dart`, `test/money_test.dart`, `test/grid_dashboard_test.dart`, `test/task_store_test.dart`
+- Living code walkthrough: `docs/WALKTHROUGH.md`
+- App shell & Vault UI: `lib/main.dart`, `lib/vault_page.dart`, `lib/app_theme.dart`, `lib/settings_page.dart`
+- Vault logic: `lib/cycle_store.dart`, `lib/cycle_dates.dart`, `lib/money.dart`
+- Grid UI & planner: `lib/grid_dashboard.dart`, `lib/task_store.dart`, `lib/day_planner.dart`
+- Tests: `test/widget_test.dart`, `test/cycle_store_test.dart`, `test/cycle_dates_test.dart`, `test/money_test.dart`, `test/grid_dashboard_test.dart`, `test/task_store_test.dart`, `test/day_planner_test.dart`
 - SQLite dependencies: `pubspec.yaml`
 
 ## Verification
 
 Most recent results:
 
-- `flutter test`: passed, 32 tests (`cycle_store_test.dart`, `task_store_test.dart`, `money_test.dart`, `grid_dashboard_test.dart`, `widget_test.dart`)
+- `flutter test`: passed, 52 tests (`cycle_dates_test.dart`, `day_planner_test.dart`, `cycle_store_test.dart`, `money_test.dart`, `task_store_test.dart`, `grid_dashboard_test.dart`, `widget_test.dart`)
 - `flutter analyze`: `No issues found!`
-- `dart format --set-exit-if-changed lib test`: clean (`Formatted 12 files (0 changed)`)
+- `dart format --set-exit-if-changed lib test`: clean (`Formatted 17 files (0 changed)`)
 
 ## Product decisions and next work
 
 - Calendar changes require explicit publish/review. Use only the 4 calendars in `docs/PROMPTS.md` (`Main Schedule`, `College | Main`, `College | Sides`, `Research`). Do not write events automatically or set a `location` unless requested.
 - Grid durations are user-entered and editable in `_AddTaskSheet` (no unprompted estimator).
-- Next work (Depth-First option 2): confirm on-phone polish of Lab Bench palette, Universal Settings, and Grid Upcoming/week nav, then proceed to next milestone (Vault semi-monthly cycle dates + H-1 rule + `Rp/day`, or Grid timeboxing).
+- Next work: install/verify on phone, then choose between Vault rollover / Bank Jago rebalancing or Google Calendar sync (explicit review/publish using `TaskCalendar`).
 
 ## Suggested skills
 

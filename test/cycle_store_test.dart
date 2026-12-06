@@ -381,4 +381,78 @@ void main() {
       await directory.delete(recursive: true);
     }
   });
+
+  test('migrates v3 database to v4 preserving data and defaulting cycle rules', () async {
+    final directory = await Directory.systemTemp.createTemp(
+      'grid-vault-v3-v4-',
+    );
+    final databasePath = join(directory.path, 'cycle.db');
+
+    try {
+      final v3Db = await openDatabase(
+        databasePath,
+        version: 3,
+        onCreate: (db, version) async {
+          await db.execute(
+            'CREATE TABLE cycle ('
+            'id INTEGER PRIMARY KEY, funds INTEGER NOT NULL, '
+            'default_funds INTEGER)',
+          );
+          await db.execute(
+            'CREATE TABLE commitments ('
+            'id INTEGER PRIMARY KEY AUTOINCREMENT, category TEXT NOT NULL, '
+            'amount INTEGER NOT NULL, position INTEGER NOT NULL)',
+          );
+          await db.execute(
+            'CREATE TABLE budget_categories ('
+            'id INTEGER PRIMARY KEY AUTOINCREMENT, category TEXT NOT NULL, '
+            "amount INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'adjustable', "
+            'position INTEGER NOT NULL)',
+          );
+          await db.execute(
+            'CREATE TABLE daily_expenses ('
+            'id INTEGER PRIMARY KEY AUTOINCREMENT, category_id INTEGER NOT NULL, '
+            'amount INTEGER NOT NULL, spent_on TEXT NOT NULL)',
+          );
+        },
+      );
+      await v3Db.insert('cycle', {
+        'id': 1,
+        'funds': 1650000,
+        'default_funds': 1650000,
+      });
+      await v3Db.close();
+
+      final store = CycleStore(databasePath: databasePath);
+      final restored = await store.load();
+      expect(restored.funds, 1650000);
+      expect(restored.defaultFunds, 1650000);
+      expect(restored.cycle2PayoutDay, 14);
+      expect(restored.h1RuleEnabled, isTrue);
+
+      await store.save(
+        const CycleData(
+          funds: 1650000,
+          defaultFunds: 1650000,
+          cycle2PayoutDay: 15,
+          h1RuleEnabled: false,
+        ),
+      );
+      final updated = await store.load();
+      expect(updated.cycle2PayoutDay, 15);
+      expect(updated.h1RuleEnabled, isFalse);
+
+      await expectLater(
+        store.save(const CycleData(funds: 1000, cycle2PayoutDay: 1)),
+        throwsArgumentError,
+      );
+      await expectLater(
+        store.save(const CycleData(funds: 1000, cycle2PayoutDay: 28)),
+        throwsArgumentError,
+      );
+      await store.close();
+    } finally {
+      await directory.delete(recursive: true);
+    }
+  });
 }

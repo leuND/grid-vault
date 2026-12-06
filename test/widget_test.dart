@@ -2,8 +2,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:grid_vault/app_theme.dart';
 import 'package:grid_vault/cycle_store.dart';
-import 'package:grid_vault/main.dart';
+import 'package:grid_vault/day_planner.dart';
+import 'package:grid_vault/vault_page.dart';
 import 'package:grid_vault/settings_page.dart';
+import 'package:grid_vault/task_store.dart';
 
 void main() {
   testWidgets('formats amounts, totals commitments and saves the cycle', (
@@ -22,8 +24,6 @@ void main() {
       tester.widget<Text>(find.byKey(const Key('money-left-this-cycle'))).data,
       '-',
     );
-    expect(find.byKey(const Key('open-cycle-setup')), findsOneWidget);
-
     await _ensureAndTap(tester, find.byKey(const Key('open-cycle-setup')));
 
     await _ensureAndTap(tester, find.text('Add fixed commitment'));
@@ -561,17 +561,21 @@ void main() {
   );
 
   testWidgets(
-    'SettingsPage shows Vault and Grid sections and invokes onVaultSaved',
+    'SettingsPage shows Vault and Grid sections and invokes save callbacks',
     (tester) async {
       final store = _MemoryCycleStore();
+      final taskStore = _MemoryTaskStore();
       var savedCount = 0;
+      var gridSavedCount = 0;
 
       await tester.pumpWidget(
         MaterialApp(
           theme: buildLabBenchTheme(),
           home: SettingsPage(
             cycleStore: store,
+            taskStore: taskStore,
             onVaultSaved: () => savedCount++,
+            onGridSaved: () => gridSavedCount++,
           ),
         ),
       );
@@ -581,13 +585,20 @@ void main() {
       expect(find.text('Vault'), findsOneWidget);
       expect(find.text('Grid'), findsOneWidget);
       expect(find.text('Cycle & fixed commitments'), findsOneWidget);
+      expect(
+        tester
+            .widget<ListTile>(find.byKey(const Key('settings-vault-dates')))
+            .enabled,
+        isTrue,
+      );
+      expect(
+        tester
+            .widget<ListTile>(find.byKey(const Key('settings-grid-planner')))
+            .enabled,
+        isTrue,
+      );
 
-      for (final title in [
-        'Cycle dates & H-1 rules',
-        'Google Calendar sync',
-        'Work hours & late-night mode',
-        'Duration presets',
-      ]) {
+      for (final title in ['Google Calendar sync', 'Duration presets']) {
         final tileFinder = find.ancestor(
           of: find.text(title),
           matching: find.byType(ListTile),
@@ -607,8 +618,93 @@ void main() {
       await _ensureAndTap(tester, find.text('Save cycle'));
 
       expect(savedCount, 1);
+
+      await tester.tap(find.byKey(const Key('settings-vault-dates')));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('h1-rule-switch')));
+      await tester.pumpAndSettle();
+      await _ensureAndEnterText(
+        tester,
+        find.byKey(const Key('cycle2-payout-day')),
+        '15',
+      );
+      await _ensureAndTap(tester, find.byKey(const Key('save-cycle-rules')));
+
+      expect(savedCount, 2);
+      final persisted = await store.load();
+      expect(persisted.h1RuleEnabled, isFalse);
+      expect(persisted.cycle2PayoutDay, 15);
+
+      await tester.tap(find.byKey(const Key('settings-grid-planner')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('planner-day-start')), findsOneWidget);
+      expect(find.text('08:00'), findsOneWidget);
+      await _ensureAndEnterText(
+        tester,
+        find.byKey(const Key('planner-break-minutes')),
+        '20',
+      );
+      await _ensureAndTap(
+        tester,
+        find.byKey(const Key('planner-past-midnight')),
+      );
+      await _ensureAndTap(
+        tester,
+        find.byKey(const Key('save-planner-settings')),
+      );
+
+      expect(gridSavedCount, 1);
+      final persistedPlanner = await taskStore.loadPlannerSettings();
+      expect(persistedPlanner.dayStartMinutes, 480);
+      expect(persistedPlanner.breakMinutes, 20);
+      expect(persistedPlanner.allowPastMidnight, isFalse);
     },
   );
+
+  testWidgets('Vault hero shows daily allowance and H-1 status', (
+    tester,
+  ) async {
+    final store = _MemoryCycleStore(
+      cycle: const CycleData(
+        funds: 1650000,
+        commitments: [Commitment(category: 'Rent', amount: 327995)],
+      ),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: VaultPage(store: store, clock: () => DateTime(2026, 12, 6)),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(
+      tester.widget<Text>(find.byKey(const Key('vault-daily-allowance'))).data,
+      '165.250 / day',
+    );
+    expect(
+      tester.widget<Text>(find.byKey(const Key('vault-cycle-status'))).data,
+      'Cycle 1 · 8 days to Dec 14',
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: VaultPage(store: store, clock: () => DateTime(2026, 12, 14)),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(
+      tester.widget<Text>(find.byKey(const Key('vault-cycle-status'))).data,
+      'Cycle 2 (H-1) · 1 dinner today · 17 days to Dec 31',
+    );
+  });
 
   test('buildLabBenchTheme uses Lab Bench palette colors', () {
     final theme = buildLabBenchTheme();
@@ -746,6 +842,8 @@ class _MemoryCycleStore extends CycleStore {
     final saved = CycleData(
       funds: funds,
       defaultFunds: cycle.defaultFunds,
+      cycle2PayoutDay: cycle.cycle2PayoutDay,
+      h1RuleEnabled: cycle.h1RuleEnabled,
       commitments: cycle.commitments,
       budgetCategories: normalizedCategories,
       expenses: existingExpenses,
@@ -806,6 +904,8 @@ class _MemoryCycleStore extends CycleStore {
     _cycle = CycleData(
       funds: current.funds,
       defaultFunds: current.defaultFunds,
+      cycle2PayoutDay: current.cycle2PayoutDay,
+      h1RuleEnabled: current.h1RuleEnabled,
       commitments: current.commitments,
       budgetCategories: current.budgetCategories,
       expenses: [expense, ...current.expenses],
@@ -823,6 +923,8 @@ class _MemoryCycleStore extends CycleStore {
     _cycle = CycleData(
       funds: current.funds,
       defaultFunds: current.defaultFunds,
+      cycle2PayoutDay: current.cycle2PayoutDay,
+      h1RuleEnabled: current.h1RuleEnabled,
       commitments: current.commitments,
       budgetCategories: current.budgetCategories,
       expenses: current.expenses
@@ -830,6 +932,24 @@ class _MemoryCycleStore extends CycleStore {
           .toList(),
     );
   }
+}
+
+class _MemoryTaskStore extends TaskStore {
+  PlannerSettings _plannerSettings = const PlannerSettings();
+
+  @override
+  Future<List<GridTask>> loadAll() async => const [];
+
+  @override
+  Future<PlannerSettings> loadPlannerSettings() async => _plannerSettings;
+
+  @override
+  Future<void> savePlannerSettings(PlannerSettings settings) async {
+    _plannerSettings = settings;
+  }
+
+  @override
+  Future<void> close() async {}
 }
 
 Future<void> _ensureVisible(WidgetTester tester, Finder finder) async {

@@ -1,10 +1,14 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:grid_vault/day_planner.dart';
 import 'package:grid_vault/grid_dashboard.dart';
 import 'package:grid_vault/task_store.dart';
 import 'package:material_ui/material_ui.dart';
 
 class _MemoryTaskStore extends TaskStore {
-  _MemoryTaskStore([List<GridTask> initial = const []]) {
+  _MemoryTaskStore([
+    List<GridTask> initial = const [],
+    PlannerSettings plannerSettings = const PlannerSettings(),
+  ]) : _plannerSettings = plannerSettings {
     for (final task in initial) {
       final id = _nextId++;
       _tasks.add(task.copyWith(id: task.id ?? id));
@@ -12,6 +16,7 @@ class _MemoryTaskStore extends TaskStore {
   }
 
   final List<GridTask> _tasks = [];
+  PlannerSettings _plannerSettings;
   int _nextId = 1;
 
   @override
@@ -27,9 +32,25 @@ class _MemoryTaskStore extends TaskStore {
       startMinutes: task.kind == TaskKind.fixedClass ? task.startMinutes : null,
       durationMinutes: task.durationMinutes,
       isDone: task.isDone,
+      calendar: task.calendar,
     );
     _tasks.add(created);
     return created;
+  }
+
+  @override
+  Future<GridTask> update(GridTask task) async {
+    final updated = task.copyWith(
+      title: task.title.trim(),
+      startMinutes: task.kind == TaskKind.fixedClass ? task.startMinutes : null,
+    );
+    for (var index = 0; index < _tasks.length; index++) {
+      if (_tasks[index].id == updated.id) {
+        _tasks[index] = updated;
+        return updated;
+      }
+    }
+    throw StateError('Task not found.');
   }
 
   @override
@@ -44,6 +65,28 @@ class _MemoryTaskStore extends TaskStore {
   @override
   Future<void> delete(int id) async {
     _tasks.removeWhere((task) => task.id == id);
+  }
+
+  @override
+  Future<PlannerSettings> loadPlannerSettings() async => _plannerSettings;
+
+  @override
+  Future<void> savePlannerSettings(PlannerSettings settings) async {
+    if (settings.dayStartMinutes < 0 || settings.dayStartMinutes > 1380) {
+      throw ArgumentError.value(
+        settings.dayStartMinutes,
+        'dayStartMinutes',
+        'Must be between 0 and 1380.',
+      );
+    }
+    if (settings.breakMinutes < 0 || settings.breakMinutes > 60) {
+      throw ArgumentError.value(
+        settings.breakMinutes,
+        'breakMinutes',
+        'Must be between 0 and 60.',
+      );
+    }
+    _plannerSettings = settings;
   }
 
   @override
@@ -430,5 +473,113 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Could not save task. Please retry.'), findsOneWidget);
+  });
+
+  testWidgets(
+    'full schedule displays timeboxed blocks, short breaks, and midnight overflow',
+    (tester) async {
+      final now = DateTime.now();
+      final today = DateTime(now.year, now.month, now.day);
+      final store = _MemoryTaskStore(
+        [
+          GridTask(
+            id: 1,
+            title: 'Linear Algebra',
+            kind: TaskKind.fixedClass,
+            date: today,
+            startMinutes: 540, // 09:00–10:00
+            durationMinutes: 60,
+          ),
+          GridTask(
+            id: 2,
+            title: 'Read paper',
+            kind: TaskKind.flexibleTask,
+            date: today,
+            durationMinutes: 45,
+          ),
+          GridTask(
+            id: 3,
+            title: 'Write summary',
+            kind: TaskKind.flexibleTask,
+            date: today,
+            durationMinutes: 60,
+          ),
+        ],
+        const PlannerSettings(
+          dayStartMinutes: 480,
+          breakMinutes: 15,
+          allowPastMidnight: true,
+        ),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: GridDashboard(store: store)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('grid-today-preview')));
+      await tester.pumpAndSettle();
+
+      expect(find.text('08:00 – 08:45'), findsOneWidget);
+      expect(find.text('09:00 – 10:00'), findsOneWidget);
+      expect(find.text('10:00 – 10:15'), findsOneWidget);
+      expect(find.text('Short break'), findsOneWidget);
+      expect(find.text('10:15 – 11:15'), findsOneWidget);
+      expect(find.text('Read paper'), findsOneWidget);
+      expect(find.text('Linear Algebra'), findsOneWidget);
+      expect(find.text('Write summary'), findsOneWidget);
+    },
+  );
+
+  testWidgets('tapping a task opens Edit task and updates title and calendar', (
+    tester,
+  ) async {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final store = _MemoryTaskStore([
+      GridTask(
+        id: 1,
+        title: 'CAD Assignment',
+        kind: TaskKind.flexibleTask,
+        date: today,
+        durationMinutes: 120,
+        calendar: TaskCalendar.collegeMain,
+      ),
+    ]);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: GridDashboard(store: store)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(find.byKey(const Key('task-edit-1')));
+    await tester.tap(find.byKey(const Key('task-edit-1')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Edit task'), findsOneWidget);
+    expect(find.text('CAD Assignment'), findsWidgets);
+
+    await tester.enterText(
+      find.byKey(const Key('task-title-input')),
+      'Updated CAD',
+    );
+    await tester.ensureVisible(find.byKey(const Key('task-calendar-dropdown')));
+    await tester.tap(find.byKey(const Key('task-calendar-dropdown')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Research').last);
+    await tester.pumpAndSettle();
+
+    await tester.ensureVisible(find.byKey(const Key('save-task-button')));
+    await tester.tap(find.byKey(const Key('save-task-button')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Updated CAD'), findsNWidgets(2));
+    final updated = (await store.loadAll()).single;
+    expect(updated.title, 'Updated CAD');
+    expect(updated.calendar, TaskCalendar.research);
   });
 }

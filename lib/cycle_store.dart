@@ -42,6 +42,8 @@ class CycleData {
   const CycleData({
     this.funds,
     this.defaultFunds,
+    this.cycle2PayoutDay = 14,
+    this.h1RuleEnabled = true,
     this.commitments = const [],
     this.budgetCategories = const [],
     this.expenses = const [],
@@ -49,6 +51,8 @@ class CycleData {
 
   final int? funds;
   final int? defaultFunds;
+  final int cycle2PayoutDay;
+  final bool h1RuleEnabled;
   final List<Commitment> commitments;
   final List<BudgetCategory> budgetCategories;
   final List<DailyExpense> expenses;
@@ -66,7 +70,7 @@ class CycleStore {
         databasePath ?? join(await getDatabasesPath(), 'grid_vault.db');
     _database = await openDatabase(
       path,
-      version: 3,
+      version: 4,
       onConfigure: (db) => db.execute('PRAGMA foreign_keys = ON'),
       onCreate: _createSchema,
       onUpgrade: _upgradeSchema,
@@ -79,7 +83,9 @@ class CycleStore {
       'CREATE TABLE cycle ('
       'id INTEGER PRIMARY KEY, '
       'funds INTEGER NOT NULL, '
-      'default_funds INTEGER)',
+      'default_funds INTEGER, '
+      'cycle2_payout_day INTEGER NOT NULL DEFAULT 14, '
+      'h1_rule_enabled INTEGER NOT NULL DEFAULT 1)',
     );
     await db.execute(
       'CREATE TABLE commitments ('
@@ -134,6 +140,27 @@ class CycleStore {
         );
       }
     }
+    if (oldVersion < 4) {
+      final cycleColumns = await db.rawQuery('PRAGMA table_info(cycle)');
+      final hasPayoutDay = cycleColumns.any(
+        (col) => col['name'] == 'cycle2_payout_day',
+      );
+      if (!hasPayoutDay) {
+        await db.execute(
+          'ALTER TABLE cycle '
+          'ADD COLUMN cycle2_payout_day INTEGER NOT NULL DEFAULT 14',
+        );
+      }
+      final hasH1Rule = cycleColumns.any(
+        (col) => col['name'] == 'h1_rule_enabled',
+      );
+      if (!hasH1Rule) {
+        await db.execute(
+          'ALTER TABLE cycle '
+          'ADD COLUMN h1_rule_enabled INTEGER NOT NULL DEFAULT 1',
+        );
+      }
+    }
   }
 
   Future<CycleData> load() async {
@@ -153,6 +180,12 @@ class CycleStore {
       defaultFunds: cycleRows.isEmpty
           ? null
           : cycleRows.first['default_funds'] as int?,
+      cycle2PayoutDay: cycleRows.isEmpty
+          ? 14
+          : (cycleRows.first['cycle2_payout_day'] as int?) ?? 14,
+      h1RuleEnabled: cycleRows.isEmpty
+          ? true
+          : ((cycleRows.first['h1_rule_enabled'] as int?) ?? 1) != 0,
       commitments: commitmentRows
           .map(
             (row) => Commitment(
@@ -194,6 +227,13 @@ class CycleStore {
         cycle.defaultFunds,
         'defaultFunds',
         'Must be non-negative.',
+      );
+    }
+    if (cycle.cycle2PayoutDay < 2 || cycle.cycle2PayoutDay > 27) {
+      throw ArgumentError.value(
+        cycle.cycle2PayoutDay,
+        'cycle2PayoutDay',
+        'Must be between 2 and 27.',
       );
     }
     final reserved = _sum(cycle.commitments.map((entry) => entry.amount));
@@ -278,6 +318,8 @@ class CycleStore {
         'id': 1,
         'funds': funds,
         'default_funds': cycle.defaultFunds,
+        'cycle2_payout_day': cycle.cycle2PayoutDay,
+        'h1_rule_enabled': cycle.h1RuleEnabled ? 1 : 0,
       }, conflictAlgorithm: ConflictAlgorithm.replace);
       await transaction.delete('commitments');
       for (var index = 0; index < cycle.commitments.length; index++) {

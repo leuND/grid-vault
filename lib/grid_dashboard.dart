@@ -1,10 +1,12 @@
+import 'package:grid_vault/day_planner.dart';
 import 'package:grid_vault/task_store.dart';
 import 'package:material_ui/material_ui.dart';
 
 class GridDashboard extends StatefulWidget {
-  const GridDashboard({super.key, this.store});
+  const GridDashboard({super.key, this.store, this.reloadToken = 0});
 
   final TaskStore? store;
+  final int reloadToken;
 
   @override
   State<GridDashboard> createState() => _GridDashboardState();
@@ -14,6 +16,7 @@ class _GridDashboardState extends State<GridDashboard> {
   late final TaskStore _store;
   late final bool _ownsStore;
   List<GridTask> _tasks = const [];
+  PlannerSettings _plannerSettings = const PlannerSettings();
   late DateTime _selectedDate;
   int _weekOffset = 0;
 
@@ -24,6 +27,14 @@ class _GridDashboardState extends State<GridDashboard> {
     _store = widget.store ?? TaskStore();
     _selectedDate = _today();
     _loadTasks();
+  }
+
+  @override
+  void didUpdateWidget(covariant GridDashboard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.reloadToken != widget.reloadToken) {
+      _loadTasks();
+    }
   }
 
   @override
@@ -59,11 +70,21 @@ class _GridDashboardState extends State<GridDashboard> {
   }
 
   Future<void> _loadTasks() async {
-    final tasks = await _store.loadAll();
-    if (!mounted) return;
-    setState(() {
-      _tasks = tasks;
-    });
+    try {
+      final tasks = await _store.loadAll();
+      final plannerSettings = await _store.loadPlannerSettings();
+      if (!mounted) return;
+      setState(() {
+        _tasks = tasks;
+        _plannerSettings = plannerSettings;
+      });
+    } catch (error) {
+      debugPrint('Failed to load tasks: $error');
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not load tasks. Please retry.')),
+      );
+    }
   }
 
   List<GridTask> _tasksForDate(DateTime date) {
@@ -106,18 +127,68 @@ class _GridDashboardState extends State<GridDashboard> {
     }
   }
 
+  Future<void> _editTask(GridTask task) async {
+    final edited = await showModalBottomSheet<GridTask>(
+      context: context,
+      isScrollControlled: true,
+      builder: (context) =>
+          _AddTaskSheet(initialDate: task.date, initialTask: task),
+    );
+    if (edited == null) return;
+    try {
+      final saved = await _store.update(edited);
+      await _loadTasks();
+      if (!mounted) return;
+      final todayMonday = _mondayOfWeek(_today());
+      final savedMonday = _mondayOfWeek(saved.date);
+      setState(() {
+        _selectedDate = saved.date;
+        _weekOffset = _weekDifference(todayMonday, savedMonday);
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Updated "${saved.title}" for ${_formatShortDate(saved.date)}',
+          ),
+        ),
+      );
+    } catch (error) {
+      debugPrint('Failed to update task: $error');
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not update task. Please retry.')),
+      );
+    }
+  }
+
   Future<void> _toggleDone(GridTask task, bool isDone) async {
     final id = task.id;
     if (id == null) return;
-    await _store.setDone(id, isDone);
-    await _loadTasks();
+    try {
+      await _store.setDone(id, isDone);
+      await _loadTasks();
+    } catch (error) {
+      debugPrint('Failed to update task status: $error');
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not update task. Please retry.')),
+      );
+    }
   }
 
   Future<void> _deleteTask(GridTask task) async {
     final id = task.id;
     if (id == null) return;
-    await _store.delete(id);
-    await _loadTasks();
+    try {
+      await _store.delete(id);
+      await _loadTasks();
+    } catch (error) {
+      debugPrint('Failed to delete task: $error');
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not delete task. Please retry.')),
+      );
+    }
   }
 
   void _openSchedulePage(DateTime date, bool isToday) {
@@ -128,6 +199,7 @@ class _GridDashboardState extends State<GridDashboard> {
           date: date,
           isToday: isToday,
           initialTasks: dayTasks,
+          plannerSettings: _plannerSettings,
           onToggleDone: _toggleDone,
           onDelete: _deleteTask,
         ),
@@ -203,6 +275,7 @@ class _GridDashboardState extends State<GridDashboard> {
               deleteKey: Key('task-delete-${selectedTasks[index].id}'),
               onToggleDone: (value) => _toggleDone(selectedTasks[index], value),
               onDelete: () => _deleteTask(selectedTasks[index]),
+              onTap: () => _editTask(selectedTasks[index]),
             ),
           ],
         ] else if (!isSelectedToday) ...[
@@ -231,6 +304,7 @@ class _GridDashboardState extends State<GridDashboard> {
               deleteKey: Key('upcoming-task-delete-${upcomingTasks[index].id}'),
               onToggleDone: (value) => _toggleDone(upcomingTasks[index], value),
               onDelete: () => _deleteTask(upcomingTasks[index]),
+              onTap: () => _editTask(upcomingTasks[index]),
             ),
           ],
         ],
@@ -396,6 +470,7 @@ class _FullDaySchedulePage extends StatefulWidget {
     required this.date,
     required this.isToday,
     required this.initialTasks,
+    required this.plannerSettings,
     required this.onToggleDone,
     required this.onDelete,
   });
@@ -403,6 +478,7 @@ class _FullDaySchedulePage extends StatefulWidget {
   final DateTime date;
   final bool isToday;
   final List<GridTask> initialTasks;
+  final PlannerSettings plannerSettings;
   final Future<void> Function(GridTask task, bool isDone) onToggleDone;
   final Future<void> Function(GridTask task) onDelete;
 
@@ -442,32 +518,144 @@ class _FullDaySchedulePageState extends State<_FullDaySchedulePage> {
     final title = widget.isToday
         ? "Today's schedule"
         : '${_formatShortDate(widget.date)} schedule';
+    final plan = _tasks.isEmpty
+        ? null
+        : buildDayPlan(_tasks, settings: widget.plannerSettings);
 
     return Scaffold(
       appBar: AppBar(title: Text(title)),
-      body: _tasks.isEmpty
+      body: plan == null
           ? const Center(
               child: Padding(
                 padding: EdgeInsets.all(24),
                 child: Text('Nothing on your schedule yet.'),
               ),
             )
-          : ListView.separated(
+          : ListView(
               padding: const EdgeInsets.all(20),
-              itemCount: _tasks.length,
-              separatorBuilder: (_, _) => const SizedBox(height: 8),
-              itemBuilder: (context, index) {
-                final task = _tasks[index];
-                return _TaskListTile(
-                  task: task,
-                  colors: colors,
-                  checkboxKey: Key('schedule-task-done-${task.id}'),
-                  deleteKey: Key('schedule-task-delete-${task.id}'),
-                  onToggleDone: (value) => _handleToggle(task, value),
-                  onDelete: () => _handleDelete(task),
-                );
-              },
+              children: [
+                for (var index = 0; index < plan.blocks.length; index++) ...[
+                  if (index > 0) const SizedBox(height: 8),
+                  _buildBlock(context, colors, plan.blocks[index]),
+                ],
+                if (plan.unscheduled.isNotEmpty) ...[
+                  const SizedBox(height: 20),
+                  Text(
+                    'Could not fit before midnight',
+                    style: Theme.of(context).textTheme.titleSmall
+                        ?.copyWith(color: colors.onSurfaceVariant),
+                  ),
+                  const SizedBox(height: 8),
+                  for (
+                    var index = 0;
+                    index < plan.unscheduled.length;
+                    index++
+                  ) ...[
+                    if (index > 0) const SizedBox(height: 8),
+                    _TaskListTile(
+                      task: plan.unscheduled[index],
+                      colors: colors,
+                      checkboxKey: Key(
+                        'schedule-task-done-${plan.unscheduled[index].id}',
+                      ),
+                      deleteKey: Key(
+                        'schedule-task-delete-${plan.unscheduled[index].id}',
+                      ),
+                      onToggleDone: (value) =>
+                          _handleToggle(plan.unscheduled[index], value),
+                      onDelete: () => _handleDelete(plan.unscheduled[index]),
+                    ),
+                  ],
+                ],
+              ],
             ),
+    );
+  }
+
+  Widget _buildBlock(
+    BuildContext context,
+    ColorScheme colors,
+    ScheduleBlock block,
+  ) {
+    final timeRange = formatTimeRange(block.startMinutes, block.endMinutes);
+    if (block.kind == ScheduleBlockKind.breakBlock) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        child: Row(
+          children: [
+            Icon(
+              Icons.coffee_outlined,
+              size: 18,
+              color: colors.onSurfaceVariant,
+            ),
+            const SizedBox(width: 8),
+            Text(
+              timeRange,
+              style: Theme.of(context).textTheme.labelMedium
+                  ?.copyWith(color: colors.onSurfaceVariant),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                block.title,
+                style: Theme.of(context).textTheme.bodySmall
+                    ?.copyWith(color: colors.onSurfaceVariant),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final task = block.task!;
+    final isFixed = block.kind == ScheduleBlockKind.fixedClass;
+    final subtitle = isFixed
+        ? 'Fixed class · ${task.durationMinutes}m'
+        : 'Focus session · ${task.durationMinutes}m';
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+      decoration: BoxDecoration(
+        border: Border.all(color: colors.outlineVariant),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Row(
+        children: [
+          Checkbox(
+            key: Key('schedule-task-done-${task.id}'),
+            value: task.isDone,
+            onChanged: (value) => _handleToggle(task, value ?? false),
+          ),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  timeRange,
+                  style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                    color: isFixed ? colors.primary : colors.secondary,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  task.title,
+                  style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                    decoration: task.isDone ? TextDecoration.lineThrough : null,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(subtitle, style: Theme.of(context).textTheme.bodySmall),
+              ],
+            ),
+          ),
+          IconButton(
+            key: Key('schedule-task-delete-${task.id}'),
+            icon: const Icon(Icons.delete_outline),
+            tooltip: 'Delete task',
+            onPressed: () => _handleDelete(task),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -530,6 +718,7 @@ class _TaskListTile extends StatelessWidget {
     required this.onToggleDone,
     required this.onDelete,
     this.showDate = false,
+    this.onTap,
   });
 
   final GridTask task;
@@ -539,6 +728,7 @@ class _TaskListTile extends StatelessWidget {
   final ValueChanged<bool> onToggleDone;
   final VoidCallback onDelete;
   final bool showDate;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
@@ -556,21 +746,31 @@ class _TaskListTile extends StatelessWidget {
             onChanged: (value) => onToggleDone(value ?? false),
           ),
           Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  task.title,
-                  style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                    decoration: task.isDone ? TextDecoration.lineThrough : null,
-                  ),
+            child: InkWell(
+              key: Key('task-edit-${task.id}'),
+              borderRadius: BorderRadius.circular(8),
+              onTap: onTap,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      task.title,
+                      style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                        decoration: task.isDone
+                            ? TextDecoration.lineThrough
+                            : null,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      _formatDetailMeta(task, showDate: showDate),
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ],
                 ),
-                const SizedBox(height: 2),
-                Text(
-                  _formatDetailMeta(task, showDate: showDate),
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
-              ],
+              ),
             ),
           ),
           IconButton(
@@ -586,9 +786,9 @@ class _TaskListTile extends StatelessWidget {
 }
 
 class _AddTaskSheet extends StatefulWidget {
-  const _AddTaskSheet({required this.initialDate});
-
+  const _AddTaskSheet({required this.initialDate, this.initialTask});
   final DateTime initialDate;
+  final GridTask? initialTask;
 
   @override
   State<_AddTaskSheet> createState() => _AddTaskSheetState();
@@ -600,12 +800,27 @@ class _AddTaskSheetState extends State<_AddTaskSheet> {
   TaskKind _kind = TaskKind.flexibleTask;
   late DateTime _date;
   TimeOfDay _startTime = const TimeOfDay(hour: 9, minute: 0);
+  TaskCalendar _calendar = TaskCalendar.collegeMain;
   String? _errorText;
 
   @override
   void initState() {
     super.initState();
     _date = widget.initialDate;
+    final existing = widget.initialTask;
+    if (existing != null) {
+      _titleController.text = existing.title;
+      _durationController.text = existing.durationMinutes.toString();
+      _kind = existing.kind;
+      _date = existing.date;
+      _calendar = existing.calendar;
+      if (existing.startMinutes != null) {
+        _startTime = TimeOfDay(
+          hour: existing.startMinutes! ~/ 60,
+          minute: existing.startMinutes! % 60,
+        );
+      }
+    }
   }
 
   @override
@@ -665,6 +880,9 @@ class _AddTaskSheetState extends State<_AddTaskSheet> {
             ? _startTime.hour * 60 + _startTime.minute
             : null,
         durationMinutes: duration,
+        id: widget.initialTask?.id,
+        isDone: widget.initialTask?.isDone ?? false,
+        calendar: _calendar,
       ),
     );
   }
@@ -673,102 +891,147 @@ class _AddTaskSheetState extends State<_AddTaskSheet> {
   Widget build(BuildContext context) {
     final bottomInset = MediaQuery.of(context).viewInsets.bottom;
 
-    return Padding(
-      padding: EdgeInsets.fromLTRB(20, 20, 20, bottomInset + 20),
-      child: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('Add a task', style: Theme.of(context).textTheme.titleLarge),
-            const SizedBox(height: 16),
-            TextField(
-              key: const Key('task-title-input'),
-              controller: _titleController,
-              autofocus: true,
-              textInputAction: TextInputAction.next,
-              decoration: const InputDecoration(
-                labelText: 'Title',
-                border: OutlineInputBorder(),
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(20, 20, 20, bottomInset + 20),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                widget.initialTask == null ? 'Add a task' : 'Edit task',
+                style: Theme.of(context).textTheme.titleLarge,
               ),
-            ),
-            const SizedBox(height: 16),
-            SizedBox(
-              width: double.infinity,
-              child: SegmentedButton<TaskKind>(
-                segments: const [
-                  ButtonSegment(
-                    value: TaskKind.fixedClass,
-                    label: Text('Fixed class'),
-                  ),
-                  ButtonSegment(
-                    value: TaskKind.flexibleTask,
-                    label: Text('Flexible task'),
-                  ),
-                ],
-                selected: {_kind},
-                onSelectionChanged: (selection) {
-                  setState(() {
-                    _kind = selection.first;
-                  });
-                },
-              ),
-            ),
-            const SizedBox(height: 16),
-            Row(
-              children: [
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: _pickDate,
-                    icon: const Icon(Icons.calendar_today_outlined, size: 18),
-                    label: Text(_formatShortDate(_date)),
-                  ),
+              const SizedBox(height: 16),
+              TextField(
+                key: const Key('task-title-input'),
+                controller: _titleController,
+                autofocus: true,
+                textInputAction: TextInputAction.next,
+                decoration: const InputDecoration(
+                  labelText: 'Title',
+                  border: OutlineInputBorder(),
                 ),
-                if (_kind == TaskKind.fixedClass) ...[
-                  const SizedBox(width: 12),
+              ),
+              const SizedBox(height: 16),
+              SizedBox(
+                width: double.infinity,
+                child: SegmentedButton<TaskKind>(
+                  segments: const [
+                    ButtonSegment(
+                      value: TaskKind.fixedClass,
+                      label: Text('Fixed class'),
+                    ),
+                    ButtonSegment(
+                      value: TaskKind.flexibleTask,
+                      label: Text('Flexible task'),
+                    ),
+                  ],
+                  selected: {_kind},
+                  onSelectionChanged: (selection) {
+                    setState(() {
+                      _kind = selection.first;
+                    });
+                  },
+                ),
+              ),
+              const SizedBox(height: 16),
+              Row(
+                children: [
                   Expanded(
                     child: OutlinedButton.icon(
-                      key: const Key('task-start-time-button'),
-                      onPressed: _pickStartTime,
-                      icon: const Icon(Icons.schedule_outlined, size: 18),
-                      label: Text(
-                        _formatMinutes(
-                          _startTime.hour * 60 + _startTime.minute,
+                      onPressed: _pickDate,
+                      icon: const Icon(Icons.calendar_today_outlined, size: 18),
+                      label: Text(_formatShortDate(_date)),
+                    ),
+                  ),
+                  if (_kind == TaskKind.fixedClass) ...[
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        key: const Key('task-start-time-button'),
+                        onPressed: _pickStartTime,
+                        icon: const Icon(Icons.schedule_outlined, size: 18),
+                        label: Text(
+                          formatMinutes24h(
+                            _startTime.hour * 60 + _startTime.minute,
+                          ),
                         ),
                       ),
                     ),
-                  ),
+                  ],
                 ],
-              ],
-            ),
-            const SizedBox(height: 16),
-            TextField(
-              key: const Key('task-duration-input'),
-              controller: _durationController,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(
-                labelText: 'Duration (minutes)',
-                border: OutlineInputBorder(),
               ),
-            ),
-            if (_errorText != null) ...[
-              const SizedBox(height: 12),
-              Text(
-                _errorText!,
-                style: Theme.of(context).textTheme.bodySmall
-                    ?.copyWith(color: Theme.of(context).colorScheme.error),
+              const SizedBox(height: 16),
+              TextField(
+                key: const Key('task-duration-input'),
+                controller: _durationController,
+                keyboardType: TextInputType.number,
+                onChanged: (_) => setState(() {}),
+                decoration: const InputDecoration(
+                  labelText: 'Duration (minutes)',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                children: [
+                  for (final minutes in [30, 60, 90, 120])
+                    ChoiceChip(
+                      label: Text('${minutes}m'),
+                      selected: _durationController.text.trim() == '$minutes',
+                      onSelected: (_) {
+                        setState(() {
+                          _durationController.text = '$minutes';
+                        });
+                      },
+                    ),
+                ],
+              ),
+              const SizedBox(height: 16),
+              DropdownButtonFormField<TaskCalendar>(
+                key: const Key('task-calendar-dropdown'),
+                initialValue: _calendar,
+                decoration: const InputDecoration(
+                  labelText: 'Calendar',
+                  border: OutlineInputBorder(),
+                ),
+                items: [
+                  for (final calendar in TaskCalendar.values)
+                    DropdownMenuItem(
+                      value: calendar,
+                      child: Text(_formatCalendarLabel(calendar)),
+                    ),
+                ],
+                onChanged: (value) {
+                  if (value == null) return;
+                  setState(() {
+                    _calendar = value;
+                  });
+                },
+              ),
+              if (_errorText != null) ...[
+                const SizedBox(height: 12),
+                Text(
+                  _errorText!,
+                  style: Theme.of(context).textTheme.bodySmall
+                      ?.copyWith(color: Theme.of(context).colorScheme.error),
+                ),
+              ],
+              const SizedBox(height: 16),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton(
+                  key: const Key('save-task-button'),
+                  onPressed: _submit,
+                  child: const Text('Save'),
+                ),
               ),
             ],
-            const SizedBox(height: 16),
-            SizedBox(
-              width: double.infinity,
-              child: FilledButton(
-                key: const Key('save-task-button'),
-                onPressed: _submit,
-                child: const Text('Save'),
-              ),
-            ),
-          ],
+          ),
         ),
       ),
     );
@@ -920,15 +1183,9 @@ int _compareTasks(GridTask a, GridTask b) {
   return (a.id ?? 0).compareTo(b.id ?? 0);
 }
 
-String _formatMinutes(int minutes) {
-  final hour = (minutes ~/ 60).toString().padLeft(2, '0');
-  final minute = (minutes % 60).toString().padLeft(2, '0');
-  return '$hour:$minute';
-}
-
 String _formatPreviewMeta(GridTask task) {
   if (task.kind == TaskKind.fixedClass) {
-    return '${_formatMinutes(task.startMinutes ?? 0)} · ${task.durationMinutes}m';
+    return '${formatMinutes24h(task.startMinutes ?? 0)} · ${task.durationMinutes}m';
   }
   return '${task.durationMinutes}m';
 }
@@ -951,7 +1208,7 @@ const _monthNames = [
 
 String _formatDetailMeta(GridTask task, {bool showDate = false}) {
   final detail = task.kind == TaskKind.fixedClass
-      ? 'Fixed class · ${_formatMinutes(task.startMinutes ?? 0)} · ${task.durationMinutes}m'
+      ? 'Fixed class · ${formatMinutes24h(task.startMinutes ?? 0)} · ${task.durationMinutes}m'
       : 'Flexible task · ${task.durationMinutes}m';
   if (!showDate) return detail;
   return '${_formatShortDate(task.date)} · $detail';
@@ -964,3 +1221,10 @@ String _formatMonthDay(DateTime date) {
 String _formatShortDate(DateTime date) {
   return '${_weekdayNames[date.weekday - 1]}, ${_formatMonthDay(date)}';
 }
+
+String _formatCalendarLabel(TaskCalendar calendar) => switch (calendar) {
+  TaskCalendar.mainSchedule => 'Main Schedule',
+  TaskCalendar.collegeMain => 'College | Main',
+  TaskCalendar.collegeSides => 'College | Sides',
+  TaskCalendar.research => 'Research',
+};

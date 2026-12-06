@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:grid_vault/day_planner.dart';
 import 'package:grid_vault/task_store.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -205,4 +206,161 @@ void main() {
       throwsArgumentError,
     );
   });
+
+  test('migrates v1 database to v2 while preserving existing tasks', () async {
+    final v1Db = await openDatabase(
+      dbPath,
+      version: 1,
+      onCreate: (db, version) async {
+        await db.execute(
+          'CREATE TABLE tasks ('
+          'id INTEGER PRIMARY KEY AUTOINCREMENT, '
+          'title TEXT NOT NULL, '
+          'kind TEXT NOT NULL, '
+          'task_date TEXT NOT NULL, '
+          'start_minutes INTEGER, '
+          'duration_minutes INTEGER NOT NULL, '
+          'is_done INTEGER NOT NULL DEFAULT 0)',
+        );
+      },
+    );
+    await v1Db.insert('tasks', {
+      'title': 'Existing v1 task',
+      'kind': TaskKind.fixedClass.name,
+      'task_date': '2026-12-06',
+      'start_minutes': 600,
+      'duration_minutes': 90,
+      'is_done': 0,
+    });
+    await v1Db.close();
+
+    final store = openStore();
+    final tasks = await store.loadAll();
+    expect(tasks, hasLength(1));
+    expect(tasks.single.title, 'Existing v1 task');
+    expect(tasks.single.startMinutes, 600);
+
+    final settings = await store.loadPlannerSettings();
+    expect(settings.dayStartMinutes, 480);
+    expect(settings.breakMinutes, 15);
+    expect(settings.allowPastMidnight, isTrue);
+  });
+
+  test('persists and validates planner settings', () async {
+    final store = openStore();
+    final initial = await store.loadPlannerSettings();
+    expect(initial.dayStartMinutes, 480);
+    expect(initial.breakMinutes, 15);
+    expect(initial.allowPastMidnight, isTrue);
+
+    await store.savePlannerSettings(
+      const PlannerSettings(
+        dayStartMinutes: 510,
+        breakMinutes: 20,
+        allowPastMidnight: false,
+      ),
+    );
+    await store.close();
+
+    final reopened = openStore();
+    final loaded = await reopened.loadPlannerSettings();
+    expect(loaded.dayStartMinutes, 510);
+    expect(loaded.breakMinutes, 20);
+    expect(loaded.allowPastMidnight, isFalse);
+
+    await expectLater(
+      reopened.savePlannerSettings(const PlannerSettings(dayStartMinutes: -1)),
+      throwsArgumentError,
+    );
+    await expectLater(
+      reopened.savePlannerSettings(
+        const PlannerSettings(dayStartMinutes: 1381),
+      ),
+      throwsArgumentError,
+    );
+    await expectLater(
+      reopened.savePlannerSettings(const PlannerSettings(breakMinutes: -1)),
+      throwsArgumentError,
+    );
+    await expectLater(
+      reopened.savePlannerSettings(const PlannerSettings(breakMinutes: 61)),
+      throwsArgumentError,
+    );
+  });
+
+  test(
+    'persists TaskCalendar, updates existing tasks, and migrates v2 to v3',
+    () async {
+      final v2Db = await openDatabase(
+        dbPath,
+        version: 2,
+        onCreate: (db, version) async {
+          await db.execute(
+            'CREATE TABLE tasks ('
+            'id INTEGER PRIMARY KEY AUTOINCREMENT, '
+            'title TEXT NOT NULL, '
+            'kind TEXT NOT NULL, '
+            'task_date TEXT NOT NULL, '
+            'start_minutes INTEGER, '
+            'duration_minutes INTEGER NOT NULL, '
+            'is_done INTEGER NOT NULL DEFAULT 0)',
+          );
+          await db.execute(
+            'CREATE TABLE planner_settings ('
+            'id INTEGER PRIMARY KEY, '
+            'day_start_minutes INTEGER NOT NULL DEFAULT 480, '
+            'break_minutes INTEGER NOT NULL DEFAULT 15, '
+            'allow_past_midnight INTEGER NOT NULL DEFAULT 1)',
+          );
+        },
+      );
+      await v2Db.insert('tasks', {
+        'title': 'Legacy v2 task',
+        'kind': TaskKind.flexibleTask.name,
+        'task_date': '2026-12-06',
+        'duration_minutes': 45,
+        'is_done': 0,
+      });
+      await v2Db.close();
+
+      final store = openStore();
+      final migrated = await store.loadAll();
+      expect(migrated.single.calendar, TaskCalendar.collegeMain);
+
+      final added = await store.add(
+        GridTask(
+          title: 'Nogogeni telemetry',
+          kind: TaskKind.flexibleTask,
+          date: DateTime(2026, 12, 7),
+          durationMinutes: 90,
+          calendar: TaskCalendar.research,
+        ),
+      );
+      expect(added.calendar, TaskCalendar.research);
+
+      final edited = await store.update(
+        added.copyWith(
+          title: 'FM Lecture',
+          kind: TaskKind.fixedClass,
+          date: DateTime(2026, 12, 8),
+          startMinutes: 930,
+          durationMinutes: 110,
+          calendar: TaskCalendar.mainSchedule,
+        ),
+      );
+      expect(edited.title, 'FM Lecture');
+      expect(edited.calendar, TaskCalendar.mainSchedule);
+
+      await store.close();
+      final reopened = openStore();
+      final reloaded = (await reopened.loadAll()).firstWhere(
+        (task) => task.id == added.id,
+      );
+      expect(reloaded.title, 'FM Lecture');
+      expect(reloaded.kind, TaskKind.fixedClass);
+      expect(reloaded.startMinutes, 930);
+      expect(reloaded.durationMinutes, 110);
+      expect(reloaded.calendar, TaskCalendar.mainSchedule);
+    },
+  );
 }

@@ -1,13 +1,26 @@
 import 'package:material_ui/material_ui.dart';
 
+import 'cycle_dates.dart';
 import 'cycle_store.dart';
+import 'day_planner.dart';
 import 'money.dart';
+import 'task_store.dart';
 
 class SettingsPage extends StatelessWidget {
-  const SettingsPage({super.key, required this.cycleStore, this.onVaultSaved});
+  const SettingsPage({
+    super.key,
+    required this.cycleStore,
+    this.taskStore,
+    this.onVaultSaved,
+    this.onGridSaved,
+    this.clock,
+  });
 
   final CycleStore cycleStore;
+  final TaskStore? taskStore;
   final VoidCallback? onVaultSaved;
+  final VoidCallback? onGridSaved;
+  final DateTime Function()? clock;
 
   Future<void> _openCycleSettings(BuildContext context) async {
     try {
@@ -20,6 +33,8 @@ class SettingsPage extends StatelessWidget {
             store: cycleStore,
             initialFunds: cycle.funds,
             initialDefaultFunds: cycle.defaultFunds,
+            initialCycle2PayoutDay: cycle.cycle2PayoutDay,
+            initialH1RuleEnabled: cycle.h1RuleEnabled,
             initialCommitments: cycle.commitments,
             budgetCategories: cycle.budgetCategories,
             totalSpent: totalSpent,
@@ -35,6 +50,68 @@ class SettingsPage extends StatelessWidget {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('Could not load cycle settings. Please retry.'),
+        ),
+      );
+    }
+  }
+
+  Future<void> _openCycleDatesSettings(BuildContext context) async {
+    try {
+      final cycle = await cycleStore.load();
+      if (!context.mounted) return;
+      final saved = await Navigator.of(context).push<CycleData>(
+        MaterialPageRoute(
+          builder: (_) => CycleDatesSettingsPage(
+            store: cycleStore,
+            initialCycle: cycle,
+            clock: clock,
+          ),
+        ),
+      );
+      if (saved != null) {
+        onVaultSaved?.call();
+      }
+    } catch (error) {
+      debugPrint('Failed to load cycle date rules: $error');
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Could not load cycle date rules. Please retry.'),
+        ),
+      );
+    }
+  }
+
+  Future<void> _openPlannerSettings(BuildContext context) async {
+    final ownsStore = taskStore == null;
+    final store = taskStore ?? TaskStore();
+    try {
+      final settings = await store.loadPlannerSettings();
+      if (!context.mounted) {
+        if (ownsStore) await store.close();
+        return;
+      }
+      final saved = await Navigator.of(context).push<bool>(
+        MaterialPageRoute(
+          builder: (_) => PlannerSettingsPage(
+            store: store,
+            initialSettings: settings,
+            ownsStore: ownsStore,
+          ),
+        ),
+      );
+      if (saved == true) {
+        onGridSaved?.call();
+      }
+    } catch (error) {
+      if (ownsStore) {
+        await store.close();
+      }
+      debugPrint('Failed to load planner settings: $error');
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Could not load planner settings. Please retry.'),
         ),
       );
     }
@@ -68,13 +145,13 @@ class SettingsPage extends StatelessWidget {
             trailing: const Icon(Icons.chevron_right),
             onTap: () => _openCycleSettings(context),
           ),
-          const ListTile(
-            enabled: false,
-            leading: Icon(Icons.date_range_outlined),
-            title: Text('Cycle dates & H-1 rules'),
-            subtitle: Text(
-              'Coming soon — semi-monthly dates and daily allowance',
-            ),
+          ListTile(
+            key: const Key('settings-vault-dates'),
+            leading: const Icon(Icons.date_range_outlined),
+            title: const Text('Cycle dates & H-1 rules'),
+            subtitle: const Text('Semi-monthly payout day and H-1 dinner rule'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => _openCycleDatesSettings(context),
           ),
           _sectionHeader(context, 'Grid'),
           const ListTile(
@@ -85,13 +162,16 @@ class SettingsPage extends StatelessWidget {
               'Coming soon — Main Schedule, College | Main, College | Sides, Research',
             ),
           ),
-          const ListTile(
-            enabled: false,
-            leading: Icon(Icons.schedule_outlined),
-            title: Text('Work hours & late-night mode'),
-            subtitle: Text(
-              'Coming soon — timeboxing defaults and past-midnight sessions',
+          ListTile(
+            key: const Key('settings-grid-planner'),
+            enabled: true,
+            leading: const Icon(Icons.schedule_outlined),
+            title: const Text('Work hours & late-night mode'),
+            subtitle: const Text(
+              'Day start, short breaks, and past-midnight focus blocks',
             ),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => _openPlannerSettings(context),
           ),
           const ListTile(
             enabled: false,
@@ -113,6 +193,8 @@ class CycleSettingsPage extends StatefulWidget {
     required this.store,
     this.initialFunds,
     this.initialDefaultFunds,
+    this.initialCycle2PayoutDay = 14,
+    this.initialH1RuleEnabled = true,
     this.initialCommitments = const [],
     this.budgetCategories = const [],
     this.totalSpent = 0,
@@ -121,6 +203,8 @@ class CycleSettingsPage extends StatefulWidget {
   final CycleStore store;
   final int? initialFunds;
   final int? initialDefaultFunds;
+  final int initialCycle2PayoutDay;
+  final bool initialH1RuleEnabled;
   final List<Commitment> initialCommitments;
   final List<BudgetCategory> budgetCategories;
   final int totalSpent;
@@ -238,6 +322,8 @@ class _CycleSettingsPageState extends State<CycleSettingsPage> {
         CycleData(
           funds: funds,
           defaultFunds: _defaultFunds,
+          cycle2PayoutDay: widget.initialCycle2PayoutDay,
+          h1RuleEnabled: widget.initialH1RuleEnabled,
           commitments: _commitments
               .map(
                 (entry) => Commitment(
@@ -478,6 +564,379 @@ class _CycleSettingsPageState extends State<CycleSettingsPage> {
             tooltip: 'Remove commitment',
             onPressed: () => _removeCommitment(entry),
             icon: const Icon(Icons.remove_circle_outline),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class CycleDatesSettingsPage extends StatefulWidget {
+  const CycleDatesSettingsPage({
+    super.key,
+    required this.store,
+    required this.initialCycle,
+    this.clock,
+  });
+
+  final CycleStore store;
+  final CycleData initialCycle;
+  final DateTime Function()? clock;
+
+  @override
+  State<CycleDatesSettingsPage> createState() => _CycleDatesSettingsPageState();
+}
+
+class _CycleDatesSettingsPageState extends State<CycleDatesSettingsPage> {
+  late final TextEditingController _payoutDayController;
+  late bool _h1RuleEnabled;
+  bool _isSaving = false;
+  bool _submitted = false;
+  String? _saveError;
+
+  @override
+  void initState() {
+    super.initState();
+    _payoutDayController = TextEditingController(
+      text: widget.initialCycle.cycle2PayoutDay.toString(),
+    );
+    _h1RuleEnabled = widget.initialCycle.h1RuleEnabled;
+  }
+
+  int? get _parsedPayoutDay {
+    final parsed = int.tryParse(_payoutDayController.text.trim());
+    if (parsed == null || parsed < 2 || parsed > 27) return null;
+    return parsed;
+  }
+
+  Future<void> _saveRules() async {
+    setState(() {
+      _submitted = true;
+      _saveError = null;
+    });
+    final payoutDay = _parsedPayoutDay;
+    if (payoutDay == null) return;
+    if (widget.initialCycle.funds == null) {
+      setState(
+        () => _saveError =
+            'Set up cycle funds in Cycle & fixed commitments first.',
+      );
+      return;
+    }
+
+    setState(() => _isSaving = true);
+    try {
+      final saved = await widget.store.save(
+        CycleData(
+          funds: widget.initialCycle.funds,
+          defaultFunds: widget.initialCycle.defaultFunds,
+          cycle2PayoutDay: payoutDay,
+          h1RuleEnabled: _h1RuleEnabled,
+          commitments: widget.initialCycle.commitments,
+          budgetCategories: widget.initialCycle.budgetCategories,
+        ),
+      );
+      if (!mounted) return;
+      Navigator.of(context).pop(saved);
+    } catch (error) {
+      debugPrint('Failed to save cycle date rules: $error');
+      if (mounted) {
+        setState(
+          () => _saveError = 'Could not save your cycle rules. Please retry.',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isSaving = false);
+    }
+  }
+
+  @override
+  void dispose() {
+    _payoutDayController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final payoutDay = _parsedPayoutDay;
+    final previewStatus = computeCycleStatus(
+      (widget.clock ?? DateTime.now)(),
+      rules: CycleRules(
+        cycle2PayoutDay: payoutDay ?? widget.initialCycle.cycle2PayoutDay,
+        h1RuleEnabled: _h1RuleEnabled,
+      ),
+    );
+    final errorColor = Theme.of(context).colorScheme.error;
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('Cycle dates & H-1 rules')),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          SwitchListTile(
+            key: const Key('h1-rule-switch'),
+            contentPadding: EdgeInsets.zero,
+            title: const Text('H-1 payout day rule'),
+            subtitle: const Text(
+              'Treat payout day (14th & month-end) as 1 dinner left, no extra Gojek',
+            ),
+            value: _h1RuleEnabled,
+            onChanged: (value) {
+              setState(() {
+                _h1RuleEnabled = value;
+                _saveError = null;
+              });
+            },
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            key: const Key('cycle2-payout-day'),
+            controller: _payoutDayController,
+            onChanged: (_) => setState(() => _saveError = null),
+            keyboardType: TextInputType.number,
+            decoration: InputDecoration(
+              labelText: 'Mid-month payout day (H-1)',
+              helperText: 'Cycle 1 runs until this day; Cycle 2 runs to month-end (2–27)',
+              errorText:
+                  (_payoutDayController.text.trim().isNotEmpty &&
+                          payoutDay == null) ||
+                      (_submitted && payoutDay == null)
+                  ? 'Enter a day between 2 and 27.'
+                  : null,
+            ),
+          ),
+          const SizedBox(height: 16),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Preview today',
+                    style: Theme.of(context).textTheme.titleSmall,
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    previewStatus.isH1Day
+                        ? 'Cycle ${previewStatus.cycleNumber} (H-1) · 1 dinner today · ${previewStatus.daysRemaining} ${previewStatus.daysRemaining == 1 ? 'day' : 'days'} to ${formatShortMonthDay(previewStatus.nextPayoutDate)}'
+                        : 'Cycle ${previewStatus.cycleNumber} · ${previewStatus.daysRemaining} ${previewStatus.daysRemaining == 1 ? 'day' : 'days'} to ${formatShortMonthDay(previewStatus.nextPayoutDate)}',
+                    key: const Key('cycle-dates-preview'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (_saveError != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 12),
+              child: Text(_saveError!, style: TextStyle(color: errorColor)),
+            ),
+          const SizedBox(height: 16),
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton(
+              key: const Key('save-cycle-rules'),
+              onPressed: _isSaving ? null : _saveRules,
+              child: Text(_isSaving ? 'Saving...' : 'Save cycle rules'),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class PlannerSettingsPage extends StatefulWidget {
+  const PlannerSettingsPage({
+    super.key,
+    required this.store,
+    required this.initialSettings,
+    this.ownsStore = false,
+  });
+
+  final TaskStore store;
+  final PlannerSettings initialSettings;
+  final bool ownsStore;
+
+  @override
+  State<PlannerSettingsPage> createState() => _PlannerSettingsPageState();
+}
+
+class _PlannerSettingsPageState extends State<PlannerSettingsPage> {
+  late int _dayStartMinutes;
+  late final TextEditingController _breakMinutesController;
+  late bool _allowPastMidnight;
+  bool _isSaving = false;
+  bool _submitted = false;
+  String? _saveError;
+
+  @override
+  void initState() {
+    super.initState();
+    _dayStartMinutes = widget.initialSettings.dayStartMinutes;
+    _breakMinutesController = TextEditingController(
+      text: widget.initialSettings.breakMinutes.toString(),
+    );
+    _allowPastMidnight = widget.initialSettings.allowPastMidnight;
+  }
+
+  @override
+  void dispose() {
+    _breakMinutesController.dispose();
+    if (widget.ownsStore) {
+      widget.store.close();
+    }
+    super.dispose();
+  }
+
+  int? get _parsedBreakMinutes {
+    final parsed = int.tryParse(_breakMinutesController.text.trim());
+    if (parsed == null || parsed < 0 || parsed > 60) return null;
+    return parsed;
+  }
+
+  bool get _hasValidDayStart =>
+      _dayStartMinutes >= 0 && _dayStartMinutes <= 1380;
+
+  Future<void> _pickDayStart() async {
+    final picked = await showTimePicker(
+      context: context,
+      initialTime: TimeOfDay(
+        hour: _dayStartMinutes ~/ 60,
+        minute: _dayStartMinutes % 60,
+      ),
+    );
+    if (picked == null || !mounted) return;
+    setState(() {
+      _dayStartMinutes = picked.hour * 60 + picked.minute;
+      _saveError = null;
+    });
+  }
+
+  Future<void> _saveSettings() async {
+    setState(() {
+      _submitted = true;
+      _saveError = null;
+    });
+    final breakMinutes = _parsedBreakMinutes;
+    if (breakMinutes == null || !_hasValidDayStart) return;
+
+    setState(() => _isSaving = true);
+    try {
+      await widget.store.savePlannerSettings(
+        PlannerSettings(
+          dayStartMinutes: _dayStartMinutes,
+          breakMinutes: breakMinutes,
+          allowPastMidnight: _allowPastMidnight,
+        ),
+      );
+      if (!mounted) return;
+      Navigator.of(context).pop(true);
+    } catch (error) {
+      debugPrint('Failed to save planner settings: $error');
+      if (mounted) {
+        setState(
+          () => _saveError = 'Could not save planner settings. Please retry.',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isSaving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final breakMinutes = _parsedBreakMinutes;
+    final errorColor = Theme.of(context).colorScheme.error;
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('Work hours & late-night mode')),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Day start time',
+                      style: Theme.of(context).textTheme.titleSmall,
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      'Earliest hour to place flexible focus blocks (00:00–23:00)',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 12),
+              OutlinedButton.icon(
+                key: const Key('planner-day-start'),
+                onPressed: _pickDayStart,
+                icon: const Icon(Icons.schedule_outlined, size: 18),
+                label: Text(formatMinutes24h(_dayStartMinutes)),
+              ),
+            ],
+          ),
+          if (!_hasValidDayStart)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(
+                'Choose a start time between 00:00 and 23:00.',
+                style: TextStyle(color: errorColor),
+              ),
+            ),
+          const SizedBox(height: 16),
+          TextField(
+            key: const Key('planner-break-minutes'),
+            controller: _breakMinutesController,
+            onChanged: (_) => setState(() => _saveError = null),
+            keyboardType: TextInputType.number,
+            decoration: InputDecoration(
+              labelText: 'Short break duration (minutes)',
+              helperText: 'Buffer inserted between blocks (0–60)',
+              errorText:
+                  (_breakMinutesController.text.trim().isNotEmpty &&
+                          breakMinutes == null) ||
+                      (_submitted && breakMinutes == null)
+                  ? 'Enter a break between 0 and 60 minutes.'
+                  : null,
+            ),
+          ),
+          const SizedBox(height: 12),
+          SwitchListTile(
+            key: const Key('planner-past-midnight'),
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Allow past-midnight blocks'),
+            subtitle: const Text(
+              'Schedule overflow sessions after 00:00 when deadlines are tight',
+            ),
+            value: _allowPastMidnight,
+            onChanged: (value) {
+              setState(() {
+                _allowPastMidnight = value;
+                _saveError = null;
+              });
+            },
+          ),
+          if (_saveError != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 12),
+              child: Text(_saveError!, style: TextStyle(color: errorColor)),
+            ),
+          const SizedBox(height: 16),
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton(
+              key: const Key('save-planner-settings'),
+              onPressed: _isSaving ? null : _saveSettings,
+              child: Text(_isSaving ? 'Saving...' : 'Save planner settings'),
+            ),
           ),
         ],
       ),
