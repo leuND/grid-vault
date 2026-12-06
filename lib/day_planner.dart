@@ -1,6 +1,6 @@
 import 'task_store.dart';
 
-enum ScheduleBlockKind { fixedClass, focusSession, breakBlock }
+enum ScheduleBlockKind { fixedClass, focusSession, breakBlock, externalEvent }
 
 class PlannerSettings {
   const PlannerSettings({
@@ -21,6 +21,8 @@ class ScheduleBlock {
     required this.title,
     required this.kind,
     this.task,
+    this.calendar,
+    this.externalEventId,
   });
 
   final int startMinutes;
@@ -28,6 +30,8 @@ class ScheduleBlock {
   final String title;
   final ScheduleBlockKind kind;
   final GridTask? task;
+  final TaskCalendar? calendar;
+  final String? externalEventId;
 }
 
 class DayPlan {
@@ -40,6 +44,7 @@ class DayPlan {
 DayPlan buildDayPlan(
   List<GridTask> dayTasks, {
   PlannerSettings settings = const PlannerSettings(),
+  List<ScheduleBlock> externalBusyBlocks = const [],
 }) {
   final fixed =
       dayTasks
@@ -67,7 +72,8 @@ DayPlan buildDayPlan(
         kind: ScheduleBlockKind.fixedClass,
         task: task,
       ),
-  ];
+    ...externalBusyBlocks,
+  ]..sort((a, b) => a.startMinutes.compareTo(b.startMinutes));
 
   final busy = <(int, int)>[];
   for (final block in blocks) {
@@ -153,6 +159,7 @@ int _blockKindOrder(ScheduleBlockKind kind) => switch (kind) {
   ScheduleBlockKind.breakBlock => 0,
   ScheduleBlockKind.focusSession => 1,
   ScheduleBlockKind.fixedClass => 2,
+  ScheduleBlockKind.externalEvent => 3,
 };
 
 String formatMinutes24h(int minutes) {

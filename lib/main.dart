@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import 'app_theme.dart';
+import 'calendar_sync.dart';
 import 'cycle_store.dart';
 import 'grid_dashboard.dart';
 import 'settings_page.dart';
@@ -30,11 +31,13 @@ class MyHomePage extends StatefulWidget {
     required this.title,
     this.cycleStore,
     this.taskStore,
+    this.calendarSyncService,
   });
 
   final String title;
   final CycleStore? cycleStore;
   final TaskStore? taskStore;
+  final CalendarSyncService? calendarSyncService;
 
   @override
   State<MyHomePage> createState() => _MyHomePageState();
@@ -43,6 +46,7 @@ class MyHomePage extends StatefulWidget {
 class _MyHomePageState extends State<MyHomePage> {
   late final CycleStore _cycleStore;
   late final TaskStore _taskStore;
+  late final CalendarSyncService _calendarSyncService;
   int _selectedIndex = 0;
   int _vaultReloadToken = 0;
   int _gridReloadToken = 0;
@@ -52,6 +56,8 @@ class _MyHomePageState extends State<MyHomePage> {
     super.initState();
     _cycleStore = widget.cycleStore ?? CycleStore();
     _taskStore = widget.taskStore ?? TaskStore();
+    _calendarSyncService =
+        widget.calendarSyncService ?? GoogleCalendarSyncService();
   }
 
   @override
@@ -71,6 +77,7 @@ class _MyHomePageState extends State<MyHomePage> {
         builder: (_) => SettingsPage(
           cycleStore: _cycleStore,
           taskStore: _taskStore,
+          calendarSyncService: _calendarSyncService,
           onVaultSaved: () {
             if (mounted) {
               setState(() => _vaultReloadToken++);
@@ -104,7 +111,11 @@ class _MyHomePageState extends State<MyHomePage> {
         index: _selectedIndex,
         children: [
           VaultPage(store: _cycleStore, reloadToken: _vaultReloadToken),
-          GridDashboard(store: _taskStore, reloadToken: _gridReloadToken),
+          GridDashboard(
+            store: _taskStore,
+            reloadToken: _gridReloadToken,
+            calendarSyncService: _calendarSyncService,
+          ),
         ],
       ),
       bottomNavigationBar: NavigationBar(

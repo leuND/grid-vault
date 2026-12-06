@@ -363,4 +363,58 @@ void main() {
       expect(reloaded.calendar, TaskCalendar.mainSchedule);
     },
   );
+
+  test('persists google_event_id and google_calendar_id via setCalendarSyncLink and migrates v3 to v4', () async {
+    final v3Db = await openDatabase(
+      dbPath,
+      version: 3,
+      onCreate: (db, version) async {
+        await db.execute(
+          'CREATE TABLE tasks ('
+          'id INTEGER PRIMARY KEY AUTOINCREMENT, '
+          'title TEXT NOT NULL, '
+          'kind TEXT NOT NULL, '
+          'task_date TEXT NOT NULL, '
+          'start_minutes INTEGER, '
+          'duration_minutes INTEGER NOT NULL, '
+          'is_done INTEGER NOT NULL DEFAULT 0, '
+          "calendar TEXT NOT NULL DEFAULT 'collegeMain')",
+        );
+        await db.execute(
+          'CREATE TABLE planner_settings ('
+          'id INTEGER PRIMARY KEY, '
+          'day_start_minutes INTEGER NOT NULL DEFAULT 480, '
+          'break_minutes INTEGER NOT NULL DEFAULT 15, '
+          'allow_past_midnight INTEGER NOT NULL DEFAULT 1)',
+        );
+      },
+    );
+    final legacyId = await v3Db.insert('tasks', {
+      'title': 'Legacy v3 task',
+      'kind': TaskKind.flexibleTask.name,
+      'task_date': '2026-12-06',
+      'duration_minutes': 60,
+      'is_done': 0,
+      'calendar': TaskCalendar.research.name,
+    });
+    await v3Db.close();
+
+    final store = openStore();
+    final migrated = (await store.loadAll()).single;
+    expect(migrated.id, legacyId);
+    expect(migrated.googleEventId, isNull);
+    expect(migrated.googleCalendarId, isNull);
+
+    await store.setCalendarSyncLink(
+      legacyId,
+      eventId: 'evt-42',
+      calendarId: 'cal-research',
+    );
+    await store.close();
+
+    final reopened = openStore();
+    final linked = (await reopened.loadAll()).single;
+    expect(linked.googleEventId, 'evt-42');
+    expect(linked.googleCalendarId, 'cal-research');
+  });
 }

@@ -198,4 +198,44 @@ void main() {
       '23:00 – 23:45',
     );
   });
+
+  test(
+    'schedules flexible tasks around externalBusyBlocks with short breaks',
+    () {
+      final plan = buildDayPlan(
+        [
+          GridTask(
+            id: 1,
+            title: 'CAD Assignment',
+            kind: TaskKind.flexibleTask,
+            date: day,
+            durationMinutes: 60,
+          ),
+        ],
+        settings: const PlannerSettings(
+          dayStartMinutes: 480, // 08:00
+          breakMinutes: 15,
+        ),
+        externalBusyBlocks: const [
+          ScheduleBlock(
+            startMinutes: 480,
+            endMinutes: 540, // 08:00–09:00 external event
+            title: 'Google Calendar Standup',
+            kind: ScheduleBlockKind.externalEvent,
+            calendar: TaskCalendar.research,
+          ),
+        ],
+      );
+
+      expect(plan.blocks, hasLength(3));
+      expect(plan.blocks[0].kind, ScheduleBlockKind.externalEvent);
+      expect(plan.blocks[0].title, 'Google Calendar Standup');
+      expect(plan.blocks[1].kind, ScheduleBlockKind.breakBlock);
+      expect(plan.blocks[1].startMinutes, 540);
+      expect(plan.blocks[1].endMinutes, 555);
+      expect(plan.blocks[2].kind, ScheduleBlockKind.focusSession);
+      expect(plan.blocks[2].startMinutes, 555); // 09:15
+      expect(plan.blocks[2].endMinutes, 615); // 10:15
+    },
+  );
 }

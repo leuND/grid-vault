@@ -1,8 +1,107 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:grid_vault/calendar_sync.dart';
 import 'package:grid_vault/day_planner.dart';
 import 'package:grid_vault/grid_dashboard.dart';
 import 'package:grid_vault/task_store.dart';
 import 'package:material_ui/material_ui.dart';
+
+class _FakeCalendarSyncService implements CalendarSyncService {
+  _FakeCalendarSyncService({this.remoteEvents = const []});
+
+  final List<RemoteCalendarEvent> remoteEvents;
+  final List<(CalendarDraftEvent draft, String targetCalendarId)> upserts = [];
+  final List<(String eventId, String calendarId)> deletes = [];
+  final List<RemoteCalendarEvent> updates = [];
+  int _nextEventId = 1;
+
+  @override
+  Future<CalendarSyncAccount?> currentAccount() async =>
+      const CalendarSyncAccount(email: 'nuel@example.com');
+
+  @override
+  Future<CalendarSyncAccount?> signIn() async =>
+      const CalendarSyncAccount(email: 'nuel@example.com');
+
+  @override
+  Future<void> signOut() async {}
+
+  @override
+  Future<Map<TaskCalendar, RemoteCalendar>> fetchAllowedCalendars() async =>
+      const {
+        TaskCalendar.mainSchedule: RemoteCalendar(
+          id: 'cal-main',
+          summary: 'Main Schedule',
+        ),
+        TaskCalendar.collegeMain: RemoteCalendar(
+          id: 'cal-college-main',
+          summary: 'College | Main',
+        ),
+        TaskCalendar.collegeSides: RemoteCalendar(
+          id: 'cal-college-sides',
+          summary: 'College | Sides',
+        ),
+        TaskCalendar.research: RemoteCalendar(
+          id: 'cal-research',
+          summary: 'Research',
+        ),
+      };
+
+  @override
+  Future<List<RemoteCalendarEvent>> fetchEventsForRange({
+    required DateTime start,
+    required DateTime end,
+  }) async => remoteEvents;
+
+  @override
+  Future<void> deleteEvent({
+    required String eventId,
+    required String calendarId,
+  }) async {
+    deletes.add((eventId, calendarId));
+  }
+
+  @override
+  Future<RemoteCalendarEvent> updateExternalEvent({
+    required RemoteCalendarEvent existing,
+    required String title,
+    required DateTime start,
+    required DateTime end,
+    required TaskCalendar targetCalendar,
+  }) async {
+    final calendars = await fetchAllowedCalendars();
+    final updated = RemoteCalendarEvent(
+      eventId: existing.eventId,
+      calendarId: calendars[targetCalendar]!.id,
+      calendar: targetCalendar,
+      title: title.trim(),
+      start: start,
+      end: end,
+    );
+    updates.add(updated);
+    return updated;
+  }
+
+  @override
+  Future<({String eventId, String calendarId, bool updated})> upsertEvent({
+    required CalendarDraftEvent draft,
+    required String targetCalendarId,
+  }) async {
+    upserts.add((draft, targetCalendarId));
+    if (draft.task.googleEventId != null &&
+        draft.task.googleCalendarId == targetCalendarId) {
+      return (
+        eventId: draft.task.googleEventId!,
+        calendarId: targetCalendarId,
+        updated: true,
+      );
+    }
+    return (
+      eventId: 'evt-${_nextEventId++}',
+      calendarId: targetCalendarId,
+      updated: false,
+    );
+  }
+}
 
 class _MemoryTaskStore extends TaskStore {
   _MemoryTaskStore([
@@ -65,6 +164,22 @@ class _MemoryTaskStore extends TaskStore {
   @override
   Future<void> delete(int id) async {
     _tasks.removeWhere((task) => task.id == id);
+  }
+
+  @override
+  Future<void> setCalendarSyncLink(
+    int id, {
+    required String eventId,
+    required String calendarId,
+  }) async {
+    for (var index = 0; index < _tasks.length; index++) {
+      if (_tasks[index].id == id) {
+        _tasks[index] = _tasks[index].copyWith(
+          googleEventId: eventId,
+          googleCalendarId: calendarId,
+        );
+      }
+    }
   }
 
   @override
@@ -581,5 +696,491 @@ void main() {
     final updated = (await store.loadAll()).single;
     expect(updated.title, 'Updated CAD');
     expect(updated.calendar, TaskCalendar.research);
+  });
+
+  testWidgets(
+    'schedule review sheet publishes checked events and marks them Update on reopen',
+    (tester) async {
+      final now = DateTime.now();
+      final today = DateTime(now.year, now.month, now.day);
+      final store = _MemoryTaskStore([
+        GridTask(
+          id: 1,
+          title: 'FM Lecture',
+          kind: TaskKind.fixedClass,
+          date: today,
+          startMinutes: 540,
+          durationMinutes: 60,
+          calendar: TaskCalendar.mainSchedule,
+        ),
+        GridTask(
+          id: 2,
+          title: 'PSB Project',
+          kind: TaskKind.flexibleTask,
+          date: today,
+          durationMinutes: 60,
+          calendar: TaskCalendar.collegeMain,
+        ),
+      ], const PlannerSettings(dayStartMinutes: 540, breakMinutes: 15));
+      final fakeSync = _FakeCalendarSyncService();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: GridDashboard(store: store, calendarSyncService: fakeSync),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('grid-today-preview')));
+      await tester.pumpAndSettle();
+      expect(find.text('Short break'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('schedule-publish-calendar')));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Review Google Calendar publish'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(BottomSheet),
+          matching: find.text('Short break'),
+        ),
+        findsNothing,
+      );
+      expect(find.text('New'), findsNWidgets(2));
+
+      // Uncheck the second task (id: 2) so only FM Lecture is published.
+      await tester.tap(find.byKey(const Key('calendar-draft-check-2')));
+      await tester.pumpAndSettle();
+      expect(find.text('Publish 1 event'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('calendar-confirm-publish')));
+      await tester.pumpAndSettle();
+
+      expect(fakeSync.upserts, hasLength(1));
+      expect(fakeSync.upserts.single.$1.title, 'FM Lecture');
+      expect(fakeSync.upserts.single.$2, 'cal-main');
+
+      final savedTasks = await store.loadAll();
+      expect(savedTasks[0].googleEventId, 'evt-1');
+      expect(savedTasks[1].googleEventId, isNull);
+
+      // Reopen review sheet: task 1 shows Update, task 2 still shows New.
+      await tester.tap(find.byKey(const Key('schedule-publish-calendar')));
+      await tester.pumpAndSettle();
+      expect(find.text('Update'), findsOneWidget);
+      expect(find.text('New'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'sync pulls external events into Today & schedule, schedules around them, and excludes from publish',
+    (tester) async {
+      final now = DateTime.now();
+      final today = DateTime(now.year, now.month, now.day);
+      final store = _MemoryTaskStore([
+        GridTask(
+          id: 1,
+          title: 'Flexible Study',
+          kind: TaskKind.flexibleTask,
+          date: today,
+          durationMinutes: 60,
+          calendar: TaskCalendar.collegeMain,
+        ),
+      ], const PlannerSettings(dayStartMinutes: 480, breakMinutes: 15));
+      final fakeSync = _FakeCalendarSyncService(
+        remoteEvents: [
+          RemoteCalendarEvent(
+            eventId: 'ext-1',
+            calendarId: 'cal-research',
+            calendar: TaskCalendar.research,
+            title: 'Nogogeni Meeting',
+            start: DateTime(today.year, today.month, today.day, 8, 0),
+            end: DateTime(today.year, today.month, today.day, 9, 0),
+          ),
+        ],
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: GridDashboard(store: store, calendarSyncService: fakeSync),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('grid-sync-calendar')));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Nogogeni Meeting'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('grid-today-preview')));
+      await tester.pumpAndSettle();
+
+      expect(find.text('08:00 – 09:00'), findsOneWidget);
+      expect(find.text('Nogogeni Meeting'), findsOneWidget);
+      expect(find.text('Google Calendar · Research'), findsOneWidget);
+      expect(find.text('09:00 – 09:15'), findsOneWidget);
+      expect(find.text('09:15 – 10:15'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('schedule-publish-calendar')));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.descendant(
+          of: find.byType(BottomSheet),
+          matching: find.text('Nogogeni Meeting'),
+        ),
+        findsNothing,
+      );
+      expect(find.text('Publish 1 event'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'tapping external event edits/moves it or deletes it from Google Calendar',
+    (tester) async {
+      final now = DateTime.now();
+      final today = DateTime(now.year, now.month, now.day);
+      final store = _MemoryTaskStore(const []);
+      final fakeSync = _FakeCalendarSyncService(
+        remoteEvents: [
+          RemoteCalendarEvent(
+            eventId: 'ext-1',
+            calendarId: 'cal-research',
+            calendar: TaskCalendar.research,
+            title: 'Lab Sync',
+            start: DateTime(today.year, today.month, today.day, 10, 0),
+            end: DateTime(today.year, today.month, today.day, 11, 0),
+          ),
+        ],
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: GridDashboard(store: store, calendarSyncService: fakeSync),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('grid-sync-calendar')));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('grid-today-preview')));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('external-event-ext-1')));
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const Key('external-title-input')),
+        'Lab Review',
+      );
+      await tester.tap(find.byKey(const Key('external-calendar-dropdown')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('College | Sides').last);
+      await tester.pumpAndSettle();
+
+      await tester.ensureVisible(find.byKey(const Key('external-save-button')));
+      await tester.tap(find.byKey(const Key('external-save-button')));
+      await tester.pumpAndSettle();
+
+      expect(fakeSync.updates, hasLength(1));
+      expect(fakeSync.updates.single.title, 'Lab Review');
+      expect(fakeSync.updates.single.calendar, TaskCalendar.collegeSides);
+      expect(find.text('Lab Review'), findsOneWidget);
+      expect(find.text('Google Calendar · College | Sides'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('external-event-ext-1')));
+      await tester.pumpAndSettle();
+
+      await tester.ensureVisible(
+        find.byKey(const Key('external-delete-button')),
+      );
+      await tester.tap(find.byKey(const Key('external-delete-button')));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('external-confirm-delete')));
+      await tester.pumpAndSettle();
+
+      expect(fakeSync.deletes, [('ext-1', 'cal-college-sides')]);
+      expect(find.text('Lab Review'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'deleting a synced task prompts to delete from Google Calendar too',
+    (tester) async {
+      final now = DateTime.now();
+      final today = DateTime(now.year, now.month, now.day);
+      final store = _MemoryTaskStore([
+        GridTask(
+          id: 1,
+          title: 'Synced Lecture',
+          kind: TaskKind.fixedClass,
+          date: today,
+          startMinutes: 540,
+          durationMinutes: 60,
+          calendar: TaskCalendar.mainSchedule,
+          googleEventId: 'evt-synced-1',
+          googleCalendarId: 'cal-main',
+        ),
+      ]);
+      final fakeSync = _FakeCalendarSyncService();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: GridDashboard(store: store, calendarSyncService: fakeSync),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.ensureVisible(find.byKey(const Key('task-delete-1')));
+      await tester.tap(find.byKey(const Key('task-delete-1')));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Delete from Google Calendar too?'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('delete-both-calendar')));
+      await tester.pumpAndSettle();
+
+      expect(fakeSync.deletes, [('evt-synced-1', 'cal-main')]);
+      expect(await store.loadAll(), isEmpty);
+    },
+  );
+
+  testWidgets(
+    'Tasks header omits schedule button and Calendar shows day schedule button only for non-today dates',
+    (tester) async {
+      final now = DateTime.now();
+      final today = DateTime(now.year, now.month, now.day);
+      final monday = today.subtract(Duration(days: today.weekday - 1));
+      final otherDay = today == monday
+          ? monday.add(const Duration(days: 1))
+          : monday;
+
+      final store = _MemoryTaskStore([
+        GridTask(
+          id: 1,
+          title: 'Other day lab',
+          kind: TaskKind.fixedClass,
+          date: otherDay,
+          startMinutes: 600,
+          durationMinutes: 60,
+        ),
+      ]);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: GridDashboard(store: store)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const Key('grid-open-selected-schedule')),
+        findsNothing,
+      );
+      expect(find.byKey(const Key('calendar-open-day-schedule')), findsNothing);
+
+      final calendarFinder = find.byKey(const Key('grid-calendar-preview'));
+      await tester.scrollUntilVisible(
+        calendarFinder,
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('calendar-open-day-schedule')), findsNothing);
+
+      final otherDayFinder = find.byKey(Key('grid-day-${otherDay.day}'));
+      await tester.ensureVisible(otherDayFinder);
+      await tester.tap(otherDayFinder);
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const Key('grid-open-selected-schedule')),
+        findsNothing,
+      );
+      final openDayScheduleFinder = find.byKey(
+        const Key('calendar-open-day-schedule'),
+      );
+      await tester.scrollUntilVisible(
+        openDayScheduleFinder,
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.ensureVisible(openDayScheduleFinder);
+      expect(openDayScheduleFinder, findsOneWidget);
+
+      await tester.tap(openDayScheduleFinder);
+      await tester.pumpAndSettle();
+
+      expect(find.text('Other day lab'), findsOneWidget);
+      expect(
+        find.byKey(const Key('schedule-publish-calendar')),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets(
+    'sync shows external event in Calendar section and allows editing and deleting it directly',
+    (tester) async {
+      final now = DateTime.now();
+      final today = DateTime(now.year, now.month, now.day);
+      final store = _MemoryTaskStore(const []);
+      final fakeSync = _FakeCalendarSyncService(
+        remoteEvents: [
+          RemoteCalendarEvent(
+            eventId: 'ext-1',
+            calendarId: 'cal-research',
+            calendar: TaskCalendar.research,
+            title: 'Lab Sync',
+            start: DateTime(today.year, today.month, today.day, 10, 0),
+            end: DateTime(today.year, today.month, today.day, 11, 0),
+          ),
+        ],
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: GridDashboard(store: store, calendarSyncService: fakeSync),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('grid-sync-calendar')));
+      await tester.pumpAndSettle();
+
+      final calendarCard = find.byKey(
+        const Key('calendar-external-event-ext-1'),
+      );
+      await tester.scrollUntilVisible(
+        calendarCard,
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.ensureVisible(calendarCard);
+      await tester.pumpAndSettle();
+
+      expect(calendarCard, findsOneWidget);
+      expect(
+        find.descendant(of: calendarCard, matching: find.text('10:00 – 11:00')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: calendarCard, matching: find.text('Lab Sync')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: calendarCard,
+          matching: find.text('Google Calendar · Research'),
+        ),
+        findsOneWidget,
+      );
+
+      await tester.tap(calendarCard);
+      await tester.pumpAndSettle();
+
+      await tester.enterText(
+        find.byKey(const Key('external-title-input')),
+        'Lab Review',
+      );
+      await tester.tap(find.byKey(const Key('external-calendar-dropdown')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('College | Sides').last);
+      await tester.pumpAndSettle();
+
+      await tester.ensureVisible(find.byKey(const Key('external-save-button')));
+      await tester.tap(find.byKey(const Key('external-save-button')));
+      await tester.pumpAndSettle();
+
+      expect(fakeSync.updates, hasLength(1));
+      expect(fakeSync.updates.single.title, 'Lab Review');
+      expect(fakeSync.updates.single.calendar, TaskCalendar.collegeSides);
+      expect(
+        find.descendant(of: calendarCard, matching: find.text('Lab Review')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: calendarCard,
+          matching: find.text('Google Calendar · College | Sides'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.text('Updated "Lab Review" in Google Calendar.'),
+        findsOneWidget,
+      );
+
+      await tester.ensureVisible(calendarCard);
+      await tester.tap(calendarCard);
+      await tester.pumpAndSettle();
+
+      await tester.ensureVisible(
+        find.byKey(const Key('external-delete-button')),
+      );
+      await tester.tap(find.byKey(const Key('external-delete-button')));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('external-confirm-delete')));
+      await tester.pumpAndSettle();
+
+      expect(fakeSync.deletes, [('ext-1', 'cal-college-sides')]);
+      expect(calendarCard, findsNothing);
+      expect(
+        find.text('Deleted "Lab Review" from Google Calendar.'),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets('Paste list parses batch lines and saves checked tasks', (
+    tester,
+  ) async {
+    final store = _MemoryTaskStore();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: GridDashboard(store: store)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('grid-batch-plan')));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(
+      find.byKey(const Key('batch-plan-input')),
+      'CAD Assignment 2h\nLab Report 90m',
+    );
+    await tester.tap(find.byKey(const Key('batch-plan-parse')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('CAD Assignment'), findsOneWidget);
+    expect(find.text('Lab Report'), findsOneWidget);
+    expect(find.text('Add 2 tasks'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('batch-draft-check-0')));
+    await tester.pumpAndSettle();
+    expect(find.text('Add 1 task'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('batch-plan-save')));
+    await tester.pumpAndSettle();
+
+    final saved = await store.loadAll();
+    expect(saved, hasLength(1));
+    expect(saved.single.title, 'Lab Report');
+    expect(saved.single.durationMinutes, 90);
+    expect(saved.single.calendar, TaskCalendar.research);
   });
 }

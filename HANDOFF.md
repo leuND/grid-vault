@@ -14,7 +14,7 @@
 - **Lab Bench** palette from the user's GSM Figma (`2 · Identity`): Lab Paper `#F2EFE6`, Graphite Ink `#1E2124`, Deep Indigo `#3F4A7A`, Fog Blue `#DCE3EA`, Field Olive `#5A6630`, Steel Grey `#6E737A`, Copper Trace `#B5703A` (no default purple).
 - Universal `SettingsPage` opened from `MyHomePage` top app bar (`Key('app-settings-button')`), containing:
   - **Vault:** `Cycle & fixed commitments` (`CycleSettingsPage`), and `Cycle dates & H-1 rules` (`CycleDatesSettingsPage`).
-  - **Grid:** `Work hours & late-night mode` (`PlannerSettingsPage`), plus placeholders for `Google Calendar sync` and `Duration presets`.
+  - **Grid:** `Google Calendar sync` (`CalendarSyncSettingsPage`), `Work hours & late-night mode` (`PlannerSettingsPage`), plus placeholder for `Duration presets`.
 
 **Vault — Cycle Settings, cycle dates / H-1 / daily allowance, spending fixes, and category classes**
 
@@ -26,12 +26,13 @@
 - **Adjust budgets** fixes: **Adjustable** (capped, independent slider + synced `Budget amount` `TextField`) vs **Normal** (no per-category cap, spends from remaining cycle money), plus a dedicated **Save budgets** button.
 - Automatic cycle rollover and Bank Jago Pocket / rebalancing guidance are not implemented yet.
 
-**Grid — Task entry, visibility, week navigation, and day timeboxing planner**
+**Grid — Task entry, visibility, week navigation, day timeboxing planner & Google Calendar sync**
 
-- `TaskStore` (`lib/task_store.dart`, `grid_tasks.db` v3) persists `GridTask` items (`fixedClass` or `flexibleTask`, plus `TaskCalendar` tag) and `PlannerSettings`, with `add`, `update`, `setDone`, and `delete`.
+- `TaskStore` (`lib/task_store.dart`, `grid_tasks.db` v4) persists `GridTask` items (`fixedClass` or `flexibleTask`, `TaskCalendar` tag, plus `googleEventId`/`googleCalendarId` sync links) and `PlannerSettings`, with `add`, `update`, `setDone`, `delete`, and `setCalendarSyncLink`.
 - `buildDayPlan` (`lib/day_planner.dart`) deterministically locks fixed classes, fits flexible tasks into earliest open gaps with short transition breaks, and supports `allowPastMidnight` (`(+1d)` after 00:00) or `unscheduled` overflow.
-- `GridDashboard` (`lib/grid_dashboard.dart`) has a tappable `Add a task` card + tap-to-edit on any task row (`_AddTaskSheet` with `TaskCalendar` selector), **Upcoming** task list, prev/next week arrows + task dots, live `Today` preview, and `_FullDaySchedulePage` rendering chronological `HH:MM – HH:MM` blocks.
-- Duration estimates and user-reviewed Google Calendar sync (`Main Schedule`, `College | Main`, `College | Sides`, `Research`) are not wired to external APIs yet.
+- `lib/calendar_sync.dart` maps `TaskCalendar` strictly to the 4 allowed calendars (`Main Schedule`, `College | Main`, `College | Sides`, `Research`), builds event drafts excluding breaks and never setting `location`, fetches & deduplicates remote events (`fetchEventsForRange`, `filterExternalCalendarEvents`, `externalBlocksForDate`), and handles Google Calendar v3 REST `PATCH`/`POST`/`DELETE` (`upsertEvent`, `updateExternalEvent`, `deleteEvent`).
+- `GridDashboard` (`lib/grid_dashboard.dart`) has a tappable `Add a task` card + tap-to-edit on any task row (`_AddTaskSheet` with `TaskCalendar` selector and duration presets), `Paste list` (`_BatchPlanSheet` backed by `lib/task_parser.dart`), **Upcoming** task list, prev/next week arrows + task dots (including pulled external events) + inline editable external events under **Calendar** + non-today schedule link, manual `Sync` button, live `Today` preview (local + external events), synced-task delete confirmation (`Local only` vs `Delete both`), `_ExternalEventSheet` to edit/move/delete external calendar events, and `_FullDaySchedulePage` with explicit review & publish (`_CalendarReviewSheet`).
+- Live Google sign-in & Calendar sync on Android works with the user's Testing-mode Android OAuth Client ID (`com.example.grid_vault` + debug SHA-1).
 
 ## Important files
 
@@ -39,23 +40,23 @@
 - Living code walkthrough: `docs/WALKTHROUGH.md`
 - App shell & Vault UI: `lib/main.dart`, `lib/vault_page.dart`, `lib/app_theme.dart`, `lib/settings_page.dart`
 - Vault logic: `lib/cycle_store.dart`, `lib/cycle_dates.dart`, `lib/money.dart`
-- Grid UI & planner: `lib/grid_dashboard.dart`, `lib/task_store.dart`, `lib/day_planner.dart`
-- Tests: `test/widget_test.dart`, `test/cycle_store_test.dart`, `test/cycle_dates_test.dart`, `test/money_test.dart`, `test/grid_dashboard_test.dart`, `test/task_store_test.dart`, `test/day_planner_test.dart`
+- Grid UI & planner: `lib/grid_dashboard.dart`, `lib/task_store.dart`, `lib/day_planner.dart`, `lib/calendar_sync.dart`, `lib/task_parser.dart`
+- Tests: `test/widget_test.dart`, `test/cycle_store_test.dart`, `test/cycle_dates_test.dart`, `test/money_test.dart`, `test/grid_dashboard_test.dart`, `test/task_store_test.dart`, `test/day_planner_test.dart`, `test/calendar_sync_test.dart`, `test/task_parser_test.dart`
 - SQLite dependencies: `pubspec.yaml`
 
 ## Verification
 
 Most recent results:
 
-- `flutter test`: passed, 52 tests (`cycle_dates_test.dart`, `day_planner_test.dart`, `cycle_store_test.dart`, `money_test.dart`, `task_store_test.dart`, `grid_dashboard_test.dart`, `widget_test.dart`)
+- `flutter test`: passed, 69 tests (`cycle_dates_test.dart`, `calendar_sync_test.dart`, `day_planner_test.dart`, `cycle_store_test.dart`, `money_test.dart`, `task_store_test.dart`, `task_parser_test.dart`, `grid_dashboard_test.dart`, `widget_test.dart`)
 - `flutter analyze`: `No issues found!`
-- `dart format --set-exit-if-changed lib test`: clean (`Formatted 17 files (0 changed)`)
+- `dart format --set-exit-if-changed lib test`: clean (`Formatted 21 files (0 changed)`)
 
 ## Product decisions and next work
 
 - Calendar changes require explicit publish/review. Use only the 4 calendars in `docs/PROMPTS.md` (`Main Schedule`, `College | Main`, `College | Sides`, `Research`). Do not write events automatically or set a `location` unless requested.
 - Grid durations are user-entered and editable in `_AddTaskSheet` (no unprompted estimator).
-- Next work: install/verify on phone, then choose between Vault rollover / Bank Jago rebalancing or Google Calendar sync (explicit review/publish using `TaskCalendar`).
+- Next work: install & verify on phone, optionally add Option C Step 2 (**Smart Plan with Gemini** + Settings API key) for messy sentence breakdown, then move to **Vault cycle rollover & Bank Jago pocket rebalancing guidance** or **Settings-editable duration presets**.
 
 ## Suggested skills
 

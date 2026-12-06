@@ -1,12 +1,20 @@
+import 'package:grid_vault/calendar_sync.dart';
 import 'package:grid_vault/day_planner.dart';
+import 'package:grid_vault/task_parser.dart';
 import 'package:grid_vault/task_store.dart';
 import 'package:material_ui/material_ui.dart';
 
 class GridDashboard extends StatefulWidget {
-  const GridDashboard({super.key, this.store, this.reloadToken = 0});
+  const GridDashboard({
+    super.key,
+    this.store,
+    this.reloadToken = 0,
+    this.calendarSyncService,
+  });
 
   final TaskStore? store;
   final int reloadToken;
+  final CalendarSyncService? calendarSyncService;
 
   @override
   State<GridDashboard> createState() => _GridDashboardState();
@@ -15,7 +23,10 @@ class GridDashboard extends StatefulWidget {
 class _GridDashboardState extends State<GridDashboard> {
   late final TaskStore _store;
   late final bool _ownsStore;
+  late final CalendarSyncService _calendarSyncService;
   List<GridTask> _tasks = const [];
+  List<RemoteCalendarEvent> _remoteEvents = const [];
+  bool _syncingCalendar = false;
   PlannerSettings _plannerSettings = const PlannerSettings();
   late DateTime _selectedDate;
   int _weekOffset = 0;
@@ -25,6 +36,8 @@ class _GridDashboardState extends State<GridDashboard> {
     super.initState();
     _ownsStore = widget.store == null;
     _store = widget.store ?? TaskStore();
+    _calendarSyncService =
+        widget.calendarSyncService ?? GoogleCalendarSyncService();
     _selectedDate = _today();
     _loadTasks();
   }
@@ -67,6 +80,48 @@ class _GridDashboardState extends State<GridDashboard> {
     );
     final toUtc = DateTime.utc(toMonday.year, toMonday.month, toMonday.day);
     return toUtc.difference(fromUtc).inDays ~/ 7;
+  }
+
+  Future<void> _loadRemoteEvents({bool interactive = false}) async {
+    if (_syncingCalendar) return;
+    setState(() => _syncingCalendar = true);
+    try {
+      final account = interactive
+          ? (await _calendarSyncService.currentAccount() ??
+                await _calendarSyncService.signIn())
+          : await _calendarSyncService.currentAccount();
+      if (account == null) {
+        if (mounted) setState(() => _syncingCalendar = false);
+        return;
+      }
+      final today = _today();
+      final events = await _calendarSyncService.fetchEventsForRange(
+        start: today.subtract(const Duration(days: 7)),
+        end: today.add(const Duration(days: 21)),
+      );
+      if (!mounted) return;
+      setState(() {
+        _remoteEvents = events;
+        _syncingCalendar = false;
+      });
+      if (interactive) {
+        final active = filterExternalCalendarEvents(events, _tasks);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Loaded ${active.length} Google Calendar events.'),
+          ),
+        );
+      }
+    } catch (error) {
+      debugPrint('Failed to sync Google Calendar: $error');
+      if (!mounted) return;
+      setState(() => _syncingCalendar = false);
+      if (interactive) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Calendar sync failed: $error')));
+      }
+    }
   }
 
   Future<void> _loadTasks() async {
@@ -161,6 +216,39 @@ class _GridDashboardState extends State<GridDashboard> {
     }
   }
 
+  Future<void> _openBatchPlanSheet() async {
+    final selected = await showModalBottomSheet<List<GridTask>>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => _BatchPlanSheet(defaultDate: _selectedDate),
+    );
+    if (selected == null || selected.isEmpty) return;
+    try {
+      for (final task in selected) {
+        await _store.add(task);
+      }
+      await _loadTasks();
+      if (!mounted) return;
+      final messenger = ScaffoldMessenger.of(context);
+      messenger.clearSnackBars();
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(
+            'Added ${selected.length} ${selected.length == 1 ? 'task' : 'tasks'}.',
+          ),
+        ),
+      );
+    } catch (error) {
+      debugPrint('Failed to save batch tasks: $error');
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Could not save pasted tasks. Please retry.'),
+        ),
+      );
+    }
+  }
+
   Future<void> _toggleDone(GridTask task, bool isDone) async {
     final id = task.id;
     if (id == null) return;
@@ -176,23 +264,111 @@ class _GridDashboardState extends State<GridDashboard> {
     }
   }
 
-  Future<void> _deleteTask(GridTask task) async {
+  Future<bool> _deleteTask(GridTask task) async {
     final id = task.id;
-    if (id == null) return;
+    if (id == null) return false;
+    var deleteRemote = false;
+    if (task.googleEventId != null && task.googleCalendarId != null) {
+      final choice = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Delete from Google Calendar too?'),
+          content: Text(
+            '"${task.title}" is published to Google Calendar. Delete it locally only, or remove it from Google Calendar as well?',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('Cancel'),
+            ),
+            TextButton(
+              key: const Key('delete-local-only'),
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('Local only'),
+            ),
+            FilledButton(
+              key: const Key('delete-both-calendar'),
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('Delete both'),
+            ),
+          ],
+        ),
+      );
+      if (choice == null || !mounted) return false;
+      deleteRemote = choice;
+    }
+
+    if (deleteRemote) {
+      try {
+        await _calendarSyncService.deleteEvent(
+          eventId: task.googleEventId!,
+          calendarId: task.googleCalendarId!,
+        );
+      } catch (error) {
+        debugPrint('Failed to delete remote calendar event: $error');
+        if (!mounted) return false;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Could not delete from Google Calendar: $error'),
+          ),
+        );
+        return false;
+      }
+    }
+
     try {
       await _store.delete(id);
       await _loadTasks();
+      return true;
     } catch (error) {
       debugPrint('Failed to delete task: $error');
-      if (!mounted) return;
+      if (!mounted) return false;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Could not delete task. Please retry.')),
       );
+      return false;
+    }
+  }
+
+  void _replaceRemoteEvent(String previousId, RemoteCalendarEvent updated) {
+    if (!mounted) return;
+    setState(() {
+      _remoteEvents = [
+        for (final item in _remoteEvents)
+          if (item.eventId == previousId) updated else item,
+      ];
+    });
+  }
+
+  void _removeRemoteEvent(String eventId) {
+    if (!mounted) return;
+    setState(() {
+      _remoteEvents = _remoteEvents
+          .where((item) => item.eventId != eventId)
+          .toList();
+    });
+  }
+
+  Future<void> _openExternalEventSheet(RemoteCalendarEvent existing) async {
+    final outcome = await _showExternalEventEditor(
+      context: context,
+      existing: existing,
+      service: _calendarSyncService,
+    );
+    if (outcome == null || !mounted) return;
+    if (outcome.deleted) {
+      _removeRemoteEvent(existing.eventId);
+      return;
+    }
+    final updated = outcome.event;
+    if (updated != null) {
+      _replaceRemoteEvent(existing.eventId, updated);
     }
   }
 
   void _openSchedulePage(DateTime date, bool isToday) {
     final dayTasks = _tasksForDate(date);
+    final externalEvents = filterExternalCalendarEvents(_remoteEvents, _tasks);
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => _FullDaySchedulePage(
@@ -200,6 +376,12 @@ class _GridDashboardState extends State<GridDashboard> {
           isToday: isToday,
           initialTasks: dayTasks,
           plannerSettings: _plannerSettings,
+          store: _store,
+          calendarSyncService: _calendarSyncService,
+          externalEvents: externalEvents,
+          onExternalEventUpdated: _replaceRemoteEvent,
+          onExternalEventDeleted: _removeRemoteEvent,
+          onTasksUpdated: _loadTasks,
           onToggleDone: _toggleDone,
           onDelete: _deleteTask,
         ),
@@ -232,7 +414,19 @@ class _GridDashboardState extends State<GridDashboard> {
       visibleMonday.month,
       visibleMonday.day + 6,
     );
-    final datesWithTasks = _tasks.map((task) => task.date).toSet();
+    final externalEvents = filterExternalCalendarEvents(_remoteEvents, _tasks);
+    final todayExternalBlocks = externalBlocksForDate(today, externalEvents);
+    final selectedExternalBlocks = externalBlocksForDate(
+      _selectedDate,
+      externalEvents,
+    );
+    final datesWithTasks = {
+      ..._tasks.map((task) => task.date),
+      ...externalEvents.map(
+        (event) =>
+            DateTime(event.start.year, event.start.month, event.start.day),
+      ),
+    };
 
     return ListView(
       padding: const EdgeInsets.all(20),
@@ -242,12 +436,28 @@ class _GridDashboardState extends State<GridDashboard> {
             Icon(Icons.grid_view_rounded, color: colors.primary),
             const SizedBox(width: 8),
             Text('Grid', style: Theme.of(context).textTheme.titleLarge),
+            const Spacer(),
+            IconButton(
+              key: const Key('grid-sync-calendar'),
+              icon: _syncingCalendar
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.sync),
+              tooltip: 'Sync Google Calendar',
+              onPressed: _syncingCalendar
+                  ? null
+                  : () => _loadRemoteEvents(interactive: true),
+            ),
           ],
         ),
         const SizedBox(height: 20),
         _TodayPreview(
           colors: colors,
           tasks: todayTasks,
+          externalBlocks: todayExternalBlocks,
           onTap: () => _openSchedulePage(today, true),
         ),
         const SizedBox(height: 28),
@@ -255,11 +465,28 @@ class _GridDashboardState extends State<GridDashboard> {
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
             Text('Tasks', style: Theme.of(context).textTheme.titleLarge),
-            if (!isSelectedToday)
-              Text(
-                _formatShortDate(_selectedDate),
-                style: Theme.of(context).textTheme.bodyMedium,
-              ),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (!isSelectedToday) ...[
+                  Text(
+                    _formatShortDate(_selectedDate),
+                    style: Theme.of(context).textTheme.bodyMedium,
+                  ),
+                  const SizedBox(width: 8),
+                ],
+                TextButton.icon(
+                  key: const Key('grid-batch-plan'),
+                  onPressed: _openBatchPlanSheet,
+                  style: TextButton.styleFrom(
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  icon: const Icon(Icons.playlist_add, size: 18),
+                  label: const Text('Paste list'),
+                ),
+              ],
+            ),
           ],
         ),
         const SizedBox(height: 12),
@@ -356,7 +583,55 @@ class _GridDashboardState extends State<GridDashboard> {
             });
           },
         ),
+        if (selectedExternalBlocks.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          for (
+            var index = 0;
+            index < selectedExternalBlocks.length;
+            index++
+          ) ...[
+            if (index > 0) const SizedBox(height: 8),
+            _buildCalendarExternalEventTile(
+              selectedExternalBlocks[index],
+              externalEvents,
+              colors,
+            ),
+          ],
+        ],
+        if (!isSelectedToday) ...[
+          const SizedBox(height: 8),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              key: const Key('calendar-open-day-schedule'),
+              onPressed: () => _openSchedulePage(_selectedDate, false),
+              icon: const Icon(Icons.view_agenda_outlined, size: 18),
+              label: Text('Open ${_formatShortDate(_selectedDate)} schedule'),
+            ),
+          ),
+        ],
       ],
+    );
+  }
+
+  Widget _buildCalendarExternalEventTile(
+    ScheduleBlock block,
+    List<RemoteCalendarEvent> externalEvents,
+    ColorScheme colors,
+  ) {
+    final matchingEvent = _findRemoteEvent(
+      externalEvents,
+      block.externalEventId,
+    );
+    return _ExternalEventTile(
+      block: block,
+      colors: colors,
+      tileKey: block.externalEventId != null
+          ? Key('calendar-external-event-${block.externalEventId}')
+          : null,
+      onTap: matchingEvent == null
+          ? null
+          : () => _openExternalEventSheet(matchingEvent),
     );
   }
 }
@@ -365,17 +640,36 @@ class _TodayPreview extends StatelessWidget {
   const _TodayPreview({
     required this.colors,
     required this.tasks,
+    this.externalBlocks = const [],
     required this.onTap,
   });
 
   final ColorScheme colors;
   final List<GridTask> tasks;
+  final List<ScheduleBlock> externalBlocks;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    final previewTasks = tasks.take(3).toList();
-    final remainingCount = tasks.length - previewTasks.length;
+    final items = [
+      for (final task in tasks)
+        (
+          title: task.title,
+          meta: _formatPreviewMeta(task),
+          isDone: task.isDone,
+          isExternal: false,
+        ),
+      for (final block in externalBlocks)
+        (
+          title: block.title,
+          meta:
+              '${formatMinutes24h(block.startMinutes)} · ${block.endMinutes - block.startMinutes}m',
+          isDone: false,
+          isExternal: true,
+        ),
+    ];
+    final previewItems = items.take(3).toList();
+    final remainingCount = items.length - previewItems.length;
 
     return Semantics(
       key: const Key('grid-today-preview'),
@@ -404,24 +698,32 @@ class _TodayPreview extends StatelessWidget {
                   ],
                 ),
                 const SizedBox(height: 24),
-                if (previewTasks.isEmpty)
+                if (previewItems.isEmpty)
                   Text(
                     'No classes or tasks scheduled.',
                     style: Theme.of(context).textTheme.bodyLarge,
                   )
                 else ...[
-                  for (var index = 0; index < previewTasks.length; index++) ...[
+                  for (var index = 0; index < previewItems.length; index++) ...[
                     if (index > 0) const SizedBox(height: 8),
                     Row(
                       children: [
+                        if (previewItems[index].isExternal) ...[
+                          Icon(
+                            Icons.event_outlined,
+                            size: 16,
+                            color: colors.onPrimaryContainer,
+                          ),
+                          const SizedBox(width: 6),
+                        ],
                         Expanded(
                           child: Text(
-                            previewTasks[index].title,
+                            previewItems[index].title,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: Theme.of(context).textTheme.bodyLarge
                                 ?.copyWith(
-                                  decoration: previewTasks[index].isDone
+                                  decoration: previewItems[index].isDone
                                       ? TextDecoration.lineThrough
                                       : null,
                                 ),
@@ -429,7 +731,7 @@ class _TodayPreview extends StatelessWidget {
                         ),
                         const SizedBox(width: 12),
                         Text(
-                          _formatPreviewMeta(previewTasks[index]),
+                          previewItems[index].meta,
                           style: Theme.of(context).textTheme.bodyMedium
                               ?.copyWith(color: colors.onPrimaryContainer),
                         ),
@@ -471,6 +773,12 @@ class _FullDaySchedulePage extends StatefulWidget {
     required this.isToday,
     required this.initialTasks,
     required this.plannerSettings,
+    required this.store,
+    required this.calendarSyncService,
+    this.externalEvents = const [],
+    required this.onExternalEventUpdated,
+    required this.onExternalEventDeleted,
+    required this.onTasksUpdated,
     required this.onToggleDone,
     required this.onDelete,
   });
@@ -479,8 +787,15 @@ class _FullDaySchedulePage extends StatefulWidget {
   final bool isToday;
   final List<GridTask> initialTasks;
   final PlannerSettings plannerSettings;
+  final TaskStore store;
+  final CalendarSyncService calendarSyncService;
+  final List<RemoteCalendarEvent> externalEvents;
+  final void Function(String previousEventId, RemoteCalendarEvent updated)
+  onExternalEventUpdated;
+  final ValueChanged<String> onExternalEventDeleted;
+  final Future<void> Function() onTasksUpdated;
   final Future<void> Function(GridTask task, bool isDone) onToggleDone;
-  final Future<void> Function(GridTask task) onDelete;
+  final Future<bool> Function(GridTask task) onDelete;
 
   @override
   State<_FullDaySchedulePage> createState() => _FullDaySchedulePageState();
@@ -488,11 +803,82 @@ class _FullDaySchedulePage extends StatefulWidget {
 
 class _FullDaySchedulePageState extends State<_FullDaySchedulePage> {
   late List<GridTask> _tasks;
+  late List<RemoteCalendarEvent> _externalEvents;
 
   @override
   void initState() {
     super.initState();
     _tasks = List.of(widget.initialTasks);
+    _externalEvents = List.of(widget.externalEvents);
+  }
+
+  Future<void> _reloadDayTasks() async {
+    await widget.onTasksUpdated();
+    final all = await widget.store.loadAll();
+    final normalized = DateTime(
+      widget.date.year,
+      widget.date.month,
+      widget.date.day,
+    );
+    final refreshed = all.where((task) => task.date == normalized).toList()
+      ..sort(_compareTasks);
+    if (!mounted) return;
+    setState(() {
+      _tasks = refreshed;
+    });
+  }
+
+  Future<void> _openPublishSheet(List<CalendarDraftEvent> drafts) async {
+    final result = await showModalBottomSheet<PublishResult>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => _CalendarReviewSheet(
+        date: widget.date,
+        initialDrafts: drafts,
+        service: widget.calendarSyncService,
+        store: widget.store,
+        onSynced: _reloadDayTasks,
+      ),
+    );
+    if (result == null || !mounted) return;
+    final parts = <String>[
+      if (result.created > 0) '${result.created} created',
+      if (result.updated > 0) '${result.updated} updated',
+      if (result.skipped > 0) '${result.skipped} skipped',
+    ];
+    final summary = parts.isEmpty
+        ? 'No events selected.'
+        : 'Calendar published: ${parts.join(', ')}.';
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(summary)));
+  }
+
+  Future<void> _openExternalEventSheet(RemoteCalendarEvent existing) async {
+    final outcome = await _showExternalEventEditor(
+      context: context,
+      existing: existing,
+      service: widget.calendarSyncService,
+    );
+    if (outcome == null || !mounted) return;
+    if (outcome.deleted) {
+      setState(() {
+        _externalEvents = _externalEvents
+            .where((item) => item.eventId != existing.eventId)
+            .toList();
+      });
+      widget.onExternalEventDeleted(existing.eventId);
+      return;
+    }
+    final updated = outcome.event;
+    if (updated != null) {
+      setState(() {
+        _externalEvents = [
+          for (final item in _externalEvents)
+            if (item.eventId == existing.eventId) updated else item,
+        ];
+      });
+      widget.onExternalEventUpdated(existing.eventId, updated);
+    }
   }
 
   Future<void> _handleToggle(GridTask task, bool isDone) async {
@@ -506,10 +892,11 @@ class _FullDaySchedulePageState extends State<_FullDaySchedulePage> {
   }
 
   Future<void> _handleDelete(GridTask task) async {
+    final deleted = await widget.onDelete(task);
+    if (!deleted || !mounted) return;
     setState(() {
       _tasks = _tasks.where((item) => item.id != task.id).toList();
     });
-    await widget.onDelete(task);
   }
 
   @override
@@ -518,12 +905,31 @@ class _FullDaySchedulePageState extends State<_FullDaySchedulePage> {
     final title = widget.isToday
         ? "Today's schedule"
         : '${_formatShortDate(widget.date)} schedule';
-    final plan = _tasks.isEmpty
+    final externalBlocks = externalBlocksForDate(widget.date, _externalEvents);
+    final plan = _tasks.isEmpty && externalBlocks.isEmpty
         ? null
-        : buildDayPlan(_tasks, settings: widget.plannerSettings);
+        : buildDayPlan(
+            _tasks,
+            settings: widget.plannerSettings,
+            externalBusyBlocks: externalBlocks,
+          );
+    final drafts = plan == null
+        ? const <CalendarDraftEvent>[]
+        : buildCalendarDrafts(widget.date, plan);
 
     return Scaffold(
-      appBar: AppBar(title: Text(title)),
+      appBar: AppBar(
+        title: Text(title),
+        actions: [
+          if (drafts.isNotEmpty)
+            IconButton(
+              key: const Key('schedule-publish-calendar'),
+              icon: const Icon(Icons.cloud_upload_outlined),
+              tooltip: 'Review & publish to Google Calendar',
+              onPressed: () => _openPublishSheet(drafts),
+            ),
+        ],
+      ),
       body: plan == null
           ? const Center(
               child: Padding(
@@ -607,6 +1013,23 @@ class _FullDaySchedulePageState extends State<_FullDaySchedulePage> {
       );
     }
 
+    if (block.kind == ScheduleBlockKind.externalEvent) {
+      final matchingEvent = _findRemoteEvent(
+        _externalEvents,
+        block.externalEventId,
+      );
+      return _ExternalEventTile(
+        block: block,
+        colors: colors,
+        tileKey: block.externalEventId != null
+            ? Key('external-event-${block.externalEventId}')
+            : null,
+        onTap: matchingEvent == null
+            ? null
+            : () => _openExternalEventSheet(matchingEvent),
+      );
+    }
+
     final task = block.task!;
     final isFixed = block.kind == ScheduleBlockKind.fixedClass;
     final subtitle = isFixed
@@ -655,6 +1078,815 @@ class _FullDaySchedulePageState extends State<_FullDaySchedulePage> {
             onPressed: () => _handleDelete(task),
           ),
         ],
+      ),
+    );
+  }
+}
+
+RemoteCalendarEvent? _findRemoteEvent(
+  List<RemoteCalendarEvent> events,
+  String? eventId,
+) {
+  if (eventId == null) return null;
+  for (final item in events) {
+    if (item.eventId == eventId) return item;
+  }
+  return null;
+}
+
+Future<({bool deleted, RemoteCalendarEvent? event})?> _showExternalEventEditor({
+  required BuildContext context,
+  required RemoteCalendarEvent existing,
+  required CalendarSyncService service,
+}) async {
+  final outcome =
+      await showModalBottomSheet<({bool deleted, RemoteCalendarEvent? event})>(
+        context: context,
+        isScrollControlled: true,
+        builder: (_) =>
+            _ExternalEventSheet(existing: existing, service: service),
+      );
+  if (outcome == null || !context.mounted) return null;
+  final message = outcome.deleted
+      ? 'Deleted "${existing.title}" from Google Calendar.'
+      : outcome.event != null
+      ? 'Updated "${outcome.event!.title}" in Google Calendar.'
+      : null;
+  if (message != null) {
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(SnackBar(content: Text(message)));
+  }
+  return outcome;
+}
+
+class _ExternalEventTile extends StatelessWidget {
+  const _ExternalEventTile({
+    required this.block,
+    required this.colors,
+    this.tileKey,
+    this.onTap,
+  });
+
+  final ScheduleBlock block;
+  final ColorScheme colors;
+  final Key? tileKey;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final timeRange = formatTimeRange(block.startMinutes, block.endMinutes);
+    final calendarLabel = block.calendar != null
+        ? 'Google Calendar · ${_formatCalendarLabel(block.calendar!)}'
+        : 'Google Calendar';
+    return Material(
+      color: colors.surfaceContainerLow,
+      borderRadius: BorderRadius.circular(14),
+      child: InkWell(
+        key: tileKey,
+        borderRadius: BorderRadius.circular(14),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(
+            border: Border.all(color: colors.outlineVariant),
+            borderRadius: BorderRadius.circular(14),
+          ),
+          child: Row(
+            children: [
+              Icon(Icons.event_outlined, size: 20, color: colors.primary),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      timeRange,
+                      style: Theme.of(context).textTheme.labelMedium
+                          ?.copyWith(color: colors.primary),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      block.title,
+                      style: Theme.of(context).textTheme.titleSmall,
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      calendarLabel,
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ],
+                ),
+              ),
+              if (onTap != null)
+                Icon(
+                  Icons.edit_outlined,
+                  size: 18,
+                  color: colors.onSurfaceVariant,
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _CalendarReviewSheet extends StatefulWidget {
+  const _CalendarReviewSheet({
+    required this.date,
+    required this.initialDrafts,
+    required this.service,
+    required this.store,
+    required this.onSynced,
+  });
+
+  final DateTime date;
+  final List<CalendarDraftEvent> initialDrafts;
+  final CalendarSyncService service;
+  final TaskStore store;
+  final Future<void> Function() onSynced;
+
+  @override
+  State<_CalendarReviewSheet> createState() => _CalendarReviewSheetState();
+}
+
+class _CalendarReviewSheetState extends State<_CalendarReviewSheet> {
+  late List<CalendarDraftEvent> _drafts;
+  bool _isPublishing = false;
+  String? _errorMessage;
+
+  @override
+  void initState() {
+    super.initState();
+    _drafts = List.of(widget.initialDrafts);
+  }
+
+  Future<void> _publish() async {
+    setState(() {
+      _isPublishing = true;
+      _errorMessage = null;
+    });
+    try {
+      var account = await widget.service.currentAccount();
+      account ??= await widget.service.signIn();
+      if (account == null) {
+        if (!mounted) return;
+        setState(() {
+          _isPublishing = false;
+          _errorMessage = 'Google sign-in cancelled.';
+        });
+        return;
+      }
+
+      final result = await publishCalendarDrafts(
+        drafts: _drafts,
+        service: widget.service,
+        store: widget.store,
+      );
+      await widget.onSynced();
+      if (!mounted) return;
+      if (result.errors.isNotEmpty) {
+        setState(() {
+          _isPublishing = false;
+          _errorMessage = result.errors.join('\n');
+        });
+        return;
+      }
+      Navigator.of(context).pop(result);
+    } catch (error) {
+      debugPrint('Calendar publish failed: $error');
+      if (!mounted) return;
+      setState(() {
+        _isPublishing = false;
+        _errorMessage = error.toString();
+      });
+    }
+  }
+
+  String _formatDraftTimeRange(CalendarDraftEvent draft) {
+    final dayStart = DateTime(
+      widget.date.year,
+      widget.date.month,
+      widget.date.day,
+    );
+    final startMinutes = draft.start.difference(dayStart).inMinutes;
+    final endMinutes = draft.end.difference(dayStart).inMinutes;
+    return formatTimeRange(startMinutes, endMinutes);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final selectedCount = _drafts.where((d) => d.selected).length;
+
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          20,
+          20,
+          20,
+          MediaQuery.viewInsetsOf(context).bottom + 20,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Review Google Calendar publish',
+              style: Theme.of(context).textTheme.titleLarge,
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Breaks are excluded and location is left blank.',
+              style: Theme.of(context).textTheme.bodySmall
+                  ?.copyWith(color: colors.onSurfaceVariant),
+            ),
+            const SizedBox(height: 12),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 340),
+              child: ListView.separated(
+                shrinkWrap: true,
+                itemCount: _drafts.length,
+                separatorBuilder: (_, _) => const SizedBox(height: 8),
+                itemBuilder: (context, index) {
+                  final draft = _drafts[index];
+                  return Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      border: Border.all(color: colors.outlineVariant),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Row(
+                      children: [
+                        Checkbox(
+                          key: Key(
+                            'calendar-draft-check-${draft.task.id ?? index}',
+                          ),
+                          value: draft.selected,
+                          onChanged: _isPublishing
+                              ? null
+                              : (value) {
+                                  setState(() {
+                                    _drafts[index] = draft.copyWith(
+                                      selected: value ?? false,
+                                    );
+                                  });
+                                },
+                        ),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                _formatDraftTimeRange(draft),
+                                style: Theme.of(context).textTheme.labelMedium
+                                    ?.copyWith(color: colors.primary),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                draft.title,
+                                style: Theme.of(context).textTheme.titleSmall,
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                _formatCalendarLabel(draft.calendar),
+                                style: Theme.of(context).textTheme.bodySmall,
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: draft.isUpdate
+                                ? colors.secondaryContainer
+                                : colors.primaryContainer,
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Text(
+                            draft.isUpdate ? 'Update' : 'New',
+                            style: Theme.of(context).textTheme.labelSmall
+                                ?.copyWith(
+                                  color: draft.isUpdate
+                                      ? colors.onSecondaryContainer
+                                      : colors.onPrimaryContainer,
+                                ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                },
+              ),
+            ),
+            if (_errorMessage != null) ...[
+              const SizedBox(height: 12),
+              Text(_errorMessage!, style: TextStyle(color: colors.error)),
+            ],
+            const SizedBox(height: 16),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton(
+                key: const Key('calendar-confirm-publish'),
+                onPressed: _isPublishing || selectedCount == 0
+                    ? null
+                    : _publish,
+                child: Text(
+                  _isPublishing
+                      ? 'Publishing...'
+                      : 'Publish $selectedCount ${selectedCount == 1 ? 'event' : 'events'}',
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ExternalEventSheet extends StatefulWidget {
+  const _ExternalEventSheet({required this.existing, required this.service});
+
+  final RemoteCalendarEvent existing;
+  final CalendarSyncService service;
+
+  @override
+  State<_ExternalEventSheet> createState() => _ExternalEventSheetState();
+}
+
+class _ExternalEventSheetState extends State<_ExternalEventSheet> {
+  late final TextEditingController _titleController;
+  late final TextEditingController _durationController;
+  late DateTime _date;
+  late TimeOfDay _startTime;
+  late TaskCalendar _calendar;
+  bool _busy = false;
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    final existing = widget.existing;
+    final durationMinutes = existing.end
+        .difference(existing.start)
+        .inMinutes
+        .clamp(1, 1440);
+    _titleController = TextEditingController(text: existing.title);
+    _durationController = TextEditingController(text: '$durationMinutes');
+    _date = DateTime(
+      existing.start.year,
+      existing.start.month,
+      existing.start.day,
+    );
+    _startTime = TimeOfDay(
+      hour: existing.start.hour,
+      minute: existing.start.minute,
+    );
+    _calendar = existing.calendar;
+  }
+
+  @override
+  void dispose() {
+    _titleController.dispose();
+    _durationController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pickDate() async {
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: _date,
+      firstDate: DateTime(_date.year - 1),
+      lastDate: DateTime(_date.year + 2),
+    );
+    if (picked != null && mounted) {
+      setState(() => _date = picked);
+    }
+  }
+
+  Future<void> _pickStartTime() async {
+    final picked = await showTimePicker(
+      context: context,
+      initialTime: _startTime,
+    );
+    if (picked != null && mounted) {
+      setState(() => _startTime = picked);
+    }
+  }
+
+  Future<void> _save() async {
+    final title = _titleController.text.trim();
+    final duration = int.tryParse(_durationController.text.trim());
+    if (title.isEmpty) {
+      setState(() => _errorText = 'Enter a title.');
+      return;
+    }
+    if (duration == null || duration <= 0) {
+      setState(() => _errorText = 'Enter a duration in minutes.');
+      return;
+    }
+
+    setState(() {
+      _busy = true;
+      _errorText = null;
+    });
+    try {
+      var account = await widget.service.currentAccount();
+      account ??= await widget.service.signIn();
+      if (account == null) {
+        if (!mounted) return;
+        setState(() {
+          _busy = false;
+          _errorText = 'Google sign-in cancelled.';
+        });
+        return;
+      }
+
+      final start = DateTime(
+        _date.year,
+        _date.month,
+        _date.day,
+        _startTime.hour,
+        _startTime.minute,
+      );
+      final end = start.add(Duration(minutes: duration));
+      final updated = await widget.service.updateExternalEvent(
+        existing: widget.existing,
+        title: title,
+        start: start,
+        end: end,
+        targetCalendar: _calendar,
+      );
+      if (!mounted) return;
+      Navigator.of(context).pop((deleted: false, event: updated));
+    } catch (error) {
+      debugPrint('Failed to update external event: $error');
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _errorText = error.toString();
+      });
+    }
+  }
+
+  Future<void> _delete() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Delete from Google Calendar?'),
+        content: Text(
+          'Remove "${widget.existing.title}" from ${_formatCalendarLabel(widget.existing.calendar)}?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            key: const Key('external-confirm-delete'),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    setState(() {
+      _busy = true;
+      _errorText = null;
+    });
+    try {
+      var account = await widget.service.currentAccount();
+      account ??= await widget.service.signIn();
+      if (account == null) {
+        if (!mounted) return;
+        setState(() {
+          _busy = false;
+          _errorText = 'Google sign-in cancelled.';
+        });
+        return;
+      }
+      await widget.service.deleteEvent(
+        eventId: widget.existing.eventId,
+        calendarId: widget.existing.calendarId,
+      );
+      if (!mounted) return;
+      Navigator.of(context).pop((deleted: true, event: null));
+    } catch (error) {
+      debugPrint('Failed to delete external event: $error');
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _errorText = error.toString();
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final startMinutes = _startTime.hour * 60 + _startTime.minute;
+    final colors = Theme.of(context).colorScheme;
+
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          20,
+          20,
+          20,
+          MediaQuery.viewInsetsOf(context).bottom + 20,
+        ),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Edit Google Calendar event',
+                style: Theme.of(context).textTheme.titleLarge,
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                key: const Key('external-title-input'),
+                controller: _titleController,
+                textInputAction: TextInputAction.next,
+                decoration: const InputDecoration(
+                  labelText: 'Title',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 16),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      key: const Key('external-date-button'),
+                      onPressed: _busy ? null : _pickDate,
+                      icon: const Icon(Icons.calendar_today_outlined, size: 18),
+                      label: Text(_formatShortDate(_date)),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      key: const Key('external-time-button'),
+                      onPressed: _busy ? null : _pickStartTime,
+                      icon: const Icon(Icons.schedule_outlined, size: 18),
+                      label: Text(formatMinutes24h(startMinutes)),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 16),
+              TextField(
+                key: const Key('external-duration-input'),
+                controller: _durationController,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(
+                  labelText: 'Duration (minutes)',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 16),
+              DropdownButtonFormField<TaskCalendar>(
+                key: const Key('external-calendar-dropdown'),
+                initialValue: _calendar,
+                decoration: const InputDecoration(
+                  labelText: 'Calendar',
+                  border: OutlineInputBorder(),
+                ),
+                items: [
+                  for (final calendar in TaskCalendar.values)
+                    DropdownMenuItem(
+                      value: calendar,
+                      child: Text(_formatCalendarLabel(calendar)),
+                    ),
+                ],
+                onChanged: _busy
+                    ? null
+                    : (value) {
+                        if (value == null) return;
+                        setState(() => _calendar = value);
+                      },
+              ),
+              if (_errorText != null) ...[
+                const SizedBox(height: 12),
+                Text(_errorText!, style: TextStyle(color: colors.error)),
+              ],
+              const SizedBox(height: 20),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton(
+                  key: const Key('external-save-button'),
+                  onPressed: _busy ? null : _save,
+                  child: Text(_busy ? 'Saving...' : 'Save to Google Calendar'),
+                ),
+              ),
+              const SizedBox(height: 8),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton(
+                  key: const Key('external-delete-button'),
+                  onPressed: _busy ? null : _delete,
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: colors.error,
+                  ),
+                  child: const Text('Delete from Google Calendar'),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _BatchPlanSheet extends StatefulWidget {
+  const _BatchPlanSheet({required this.defaultDate});
+
+  final DateTime defaultDate;
+
+  @override
+  State<_BatchPlanSheet> createState() => _BatchPlanSheetState();
+}
+
+class _BatchPlanSheetState extends State<_BatchPlanSheet> {
+  final _inputController = TextEditingController();
+  List<({GridTask task, bool selected})> _drafts = const [];
+  String? _errorText;
+
+  @override
+  void dispose() {
+    _inputController.dispose();
+    super.dispose();
+  }
+
+  void _parse() {
+    final parsed = parseBatchTaskInput(
+      _inputController.text,
+      defaultDate: widget.defaultDate,
+    );
+    if (parsed.isEmpty) {
+      setState(() {
+        _drafts = const [];
+        _errorText = 'Nothing could be parsed. Add at least one task line.';
+      });
+      return;
+    }
+    setState(() {
+      _drafts = [for (final task in parsed) (task: task, selected: true)];
+      _errorText = null;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final selectedTasks = [
+      for (final item in _drafts)
+        if (item.selected) item.task,
+    ];
+
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          20,
+          20,
+          20,
+          MediaQuery.viewInsetsOf(context).bottom + 20,
+        ),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Paste task list',
+                style: Theme.of(context).textTheme.titleLarge,
+              ),
+              const SizedBox(height: 4),
+              Text(
+                'One task per line or separated by ";". Supports durations (2h, 90m), times (15:30), and days (tomorrow, Fri).',
+                style: Theme.of(context).textTheme.bodySmall
+                    ?.copyWith(color: colors.onSurfaceVariant),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                key: const Key('batch-plan-input'),
+                controller: _inputController,
+                minLines: 3,
+                maxLines: 6,
+                decoration: const InputDecoration(
+                  hintText: 'CAD Assignment 2h tomorrow\nFM class 15:30 110m\nLab report 90m research',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 12),
+              OutlinedButton.icon(
+                key: const Key('batch-plan-parse'),
+                onPressed: _parse,
+                icon: const Icon(Icons.playlist_add_check, size: 18),
+                label: const Text('Preview tasks'),
+              ),
+              if (_errorText != null) ...[
+                const SizedBox(height: 8),
+                Text(_errorText!, style: TextStyle(color: colors.error)),
+              ],
+              if (_drafts.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 240),
+                  child: ListView.separated(
+                    shrinkWrap: true,
+                    itemCount: _drafts.length,
+                    separatorBuilder: (_, _) => const SizedBox(height: 8),
+                    itemBuilder: (context, index) {
+                      final item = _drafts[index];
+                      final task = item.task;
+                      final timePart = task.kind == TaskKind.fixedClass
+                          ? '${formatMinutes24h(task.startMinutes ?? 0)} · '
+                          : '';
+                      final meta =
+                          '${_formatShortDate(task.date)} · $timePart${task.durationMinutes}m · ${_formatCalendarLabel(task.calendar)}';
+                      return Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 8,
+                        ),
+                        decoration: BoxDecoration(
+                          border: Border.all(color: colors.outlineVariant),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Row(
+                          children: [
+                            Checkbox(
+                              key: Key('batch-draft-check-$index'),
+                              value: item.selected,
+                              onChanged: (value) {
+                                setState(() {
+                                  _drafts[index] = (
+                                    task: task,
+                                    selected: value ?? false,
+                                  );
+                                });
+                              },
+                            ),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    task.title,
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .titleSmall,
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    meta,
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .bodySmall,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
+                ),
+                const SizedBox(height: 16),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton(
+                    key: const Key('batch-plan-save'),
+                    onPressed: selectedTasks.isEmpty
+                        ? null
+                        : () => Navigator.of(context).pop(selectedTasks),
+                    child: Text(
+                      'Add ${selectedTasks.length} ${selectedTasks.length == 1 ? 'task' : 'tasks'}',
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -1222,9 +2454,5 @@ String _formatShortDate(DateTime date) {
   return '${_weekdayNames[date.weekday - 1]}, ${_formatMonthDay(date)}';
 }
 
-String _formatCalendarLabel(TaskCalendar calendar) => switch (calendar) {
-  TaskCalendar.mainSchedule => 'Main Schedule',
-  TaskCalendar.collegeMain => 'College | Main',
-  TaskCalendar.collegeSides => 'College | Sides',
-  TaskCalendar.research => 'Research',
-};
+String _formatCalendarLabel(TaskCalendar calendar) =>
+    allowedCalendarNames[calendar]!;

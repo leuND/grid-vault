@@ -17,6 +17,8 @@ class GridTask {
     required this.durationMinutes,
     this.isDone = false,
     this.calendar = TaskCalendar.collegeMain,
+    this.googleEventId,
+    this.googleCalendarId,
   }) : date = DateTime(date.year, date.month, date.day);
 
   final int? id;
@@ -27,6 +29,8 @@ class GridTask {
   final int durationMinutes;
   final bool isDone;
   final TaskCalendar calendar;
+  final String? googleEventId;
+  final String? googleCalendarId;
 
   GridTask copyWith({
     int? id,
@@ -38,6 +42,9 @@ class GridTask {
     int? durationMinutes,
     bool? isDone,
     TaskCalendar? calendar,
+    String? googleEventId,
+    String? googleCalendarId,
+    bool clearSyncLink = false,
   }) {
     final nextKind = kind ?? this.kind;
     return GridTask(
@@ -51,6 +58,12 @@ class GridTask {
       durationMinutes: durationMinutes ?? this.durationMinutes,
       isDone: isDone ?? this.isDone,
       calendar: calendar ?? this.calendar,
+      googleEventId: clearSyncLink
+          ? null
+          : (googleEventId ?? this.googleEventId),
+      googleCalendarId: clearSyncLink
+          ? null
+          : (googleCalendarId ?? this.googleCalendarId),
     );
   }
 }
@@ -67,7 +80,7 @@ class TaskStore {
         databasePath ?? join(await getDatabasesPath(), 'grid_tasks.db');
     _database = await openDatabase(
       path,
-      version: 3,
+      version: 4,
       onCreate: (db, version) async {
         await db.execute(
           'CREATE TABLE tasks ('
@@ -78,7 +91,9 @@ class TaskStore {
           'start_minutes INTEGER, '
           'duration_minutes INTEGER NOT NULL, '
           'is_done INTEGER NOT NULL DEFAULT 0, '
-          "calendar TEXT NOT NULL DEFAULT 'collegeMain')",
+          "calendar TEXT NOT NULL DEFAULT 'collegeMain', "
+          'google_event_id TEXT, '
+          'google_calendar_id TEXT)',
         );
         await _createPlannerSettingsTable(db);
       },
@@ -86,12 +101,24 @@ class TaskStore {
         if (oldVersion < 2) {
           await _createPlannerSettingsTable(db);
         }
-        if (oldVersion < 3) {
+        if (oldVersion < 4) {
           final columns = await db.rawQuery('PRAGMA table_info(tasks)');
-          final hasCalendar = columns.any((col) => col['name'] == 'calendar');
-          if (!hasCalendar) {
+          final columnNames = columns
+              .map((col) => col['name'] as String?)
+              .toSet();
+          if (!columnNames.contains('calendar')) {
             await db.execute(
               "ALTER TABLE tasks ADD COLUMN calendar TEXT NOT NULL DEFAULT 'collegeMain'",
+            );
+          }
+          if (!columnNames.contains('google_event_id')) {
+            await db.execute(
+              'ALTER TABLE tasks ADD COLUMN google_event_id TEXT',
+            );
+          }
+          if (!columnNames.contains('google_calendar_id')) {
+            await db.execute(
+              'ALTER TABLE tasks ADD COLUMN google_calendar_id TEXT',
             );
           }
         }
@@ -128,6 +155,8 @@ class TaskStore {
         calendar: TaskCalendar.values.byName(
           (row['calendar'] as String?) ?? 'collegeMain',
         ),
+        googleEventId: row['google_event_id'] as String?,
+        googleCalendarId: row['google_calendar_id'] as String?,
       );
     }).toList();
   }
@@ -174,6 +203,8 @@ class TaskStore {
       'duration_minutes': task.durationMinutes,
       'is_done': task.isDone ? 1 : 0,
       'calendar': task.calendar.name,
+      'google_event_id': task.googleEventId,
+      'google_calendar_id': task.googleCalendarId,
     });
 
     return GridTask(
@@ -185,6 +216,8 @@ class TaskStore {
       durationMinutes: task.durationMinutes,
       isDone: task.isDone,
       calendar: task.calendar,
+      googleEventId: task.googleEventId,
+      googleCalendarId: task.googleCalendarId,
     );
   }
 
@@ -205,6 +238,8 @@ class TaskStore {
         'start_minutes': prepared.startMinutes,
         'duration_minutes': task.durationMinutes,
         'is_done': task.isDone ? 1 : 0,
+        'google_event_id': task.googleEventId,
+        'google_calendar_id': task.googleCalendarId,
       },
       where: 'id = ?',
       whereArgs: [id],
@@ -213,6 +248,20 @@ class TaskStore {
       title: prepared.title,
       date: prepared.date,
       startMinutes: prepared.startMinutes,
+    );
+  }
+
+  Future<void> setCalendarSyncLink(
+    int id, {
+    required String eventId,
+    required String calendarId,
+  }) async {
+    final db = await _db;
+    await db.update(
+      'tasks',
+      {'google_event_id': eventId, 'google_calendar_id': calendarId},
+      where: 'id = ?',
+      whereArgs: [id],
     );
   }
 

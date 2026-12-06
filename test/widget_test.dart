@@ -597,15 +597,21 @@ void main() {
             .enabled,
         isTrue,
       );
+      expect(
+        tester
+            .widget<ListTile>(
+              find.byKey(const Key('settings-grid-calendar-sync')),
+            )
+            .enabled,
+        isTrue,
+      );
 
-      for (final title in ['Google Calendar sync', 'Duration presets']) {
-        final tileFinder = find.ancestor(
-          of: find.text(title),
-          matching: find.byType(ListTile),
-        );
-        expect(tileFinder, findsOneWidget);
-        expect(tester.widget<ListTile>(tileFinder).enabled, isFalse);
-      }
+      final durationPresetTile = find.ancestor(
+        of: find.text('Duration presets'),
+        matching: find.byType(ListTile),
+      );
+      expect(durationPresetTile, findsOneWidget);
+      expect(tester.widget<ListTile>(durationPresetTile).enabled, isFalse);
 
       await tester.tap(find.byKey(const Key('settings-vault-cycle')));
       await tester.pumpAndSettle();

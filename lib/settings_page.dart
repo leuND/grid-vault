@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import 'calendar_sync.dart';
 import 'cycle_dates.dart';
 import 'cycle_store.dart';
 import 'day_planner.dart';
@@ -11,6 +12,7 @@ class SettingsPage extends StatelessWidget {
     super.key,
     required this.cycleStore,
     this.taskStore,
+    this.calendarSyncService,
     this.onVaultSaved,
     this.onGridSaved,
     this.clock,
@@ -18,6 +20,7 @@ class SettingsPage extends StatelessWidget {
 
   final CycleStore cycleStore;
   final TaskStore? taskStore;
+  final CalendarSyncService? calendarSyncService;
   final VoidCallback? onVaultSaved;
   final VoidCallback? onGridSaved;
   final DateTime Function()? clock;
@@ -117,6 +120,16 @@ class SettingsPage extends StatelessWidget {
     }
   }
 
+  void _openCalendarSyncSettings(BuildContext context) {
+    Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => CalendarSyncSettingsPage(
+          service: calendarSyncService ?? GoogleCalendarSyncService(),
+        ),
+      ),
+    );
+  }
+
   Widget _sectionHeader(BuildContext context, String title) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
@@ -154,13 +167,15 @@ class SettingsPage extends StatelessWidget {
             onTap: () => _openCycleDatesSettings(context),
           ),
           _sectionHeader(context, 'Grid'),
-          const ListTile(
-            enabled: false,
-            leading: Icon(Icons.calendar_month_outlined),
-            title: Text('Google Calendar sync'),
-            subtitle: Text(
-              'Coming soon — Main Schedule, College | Main, College | Sides, Research',
+          ListTile(
+            key: const Key('settings-grid-calendar-sync'),
+            leading: const Icon(Icons.calendar_month_outlined),
+            title: const Text('Google Calendar sync'),
+            subtitle: const Text(
+              'Main Schedule, College | Main, College | Sides, Research',
             ),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => _openCalendarSyncSettings(context),
           ),
           ListTile(
             key: const Key('settings-grid-planner'),
@@ -938,6 +953,225 @@ class _PlannerSettingsPageState extends State<PlannerSettingsPage> {
               child: Text(_isSaving ? 'Saving...' : 'Save planner settings'),
             ),
           ),
+        ],
+      ),
+    );
+  }
+}
+
+class CalendarSyncSettingsPage extends StatefulWidget {
+  const CalendarSyncSettingsPage({super.key, required this.service});
+
+  final CalendarSyncService service;
+
+  @override
+  State<CalendarSyncSettingsPage> createState() =>
+      _CalendarSyncSettingsPageState();
+}
+
+class _CalendarSyncSettingsPageState extends State<CalendarSyncSettingsPage> {
+  CalendarSyncAccount? _account;
+  Map<TaskCalendar, RemoteCalendar>? _matchedCalendars;
+  bool _loadingAccount = true;
+  bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadAccount();
+  }
+
+  Future<void> _loadAccount() async {
+    try {
+      final account = await widget.service.currentAccount();
+      if (!mounted) return;
+      setState(() {
+        _account = account;
+        _loadingAccount = false;
+      });
+      if (account != null) {
+        await _checkCalendars();
+      }
+    } catch (error) {
+      debugPrint('Failed to load Google account: $error');
+      if (!mounted) return;
+      setState(() => _loadingAccount = false);
+    }
+  }
+
+  Future<void> _connectAccount() async {
+    setState(() => _busy = true);
+    try {
+      final account = await widget.service.signIn();
+      if (!mounted) return;
+      setState(() {
+        _account = account;
+        _matchedCalendars = null;
+      });
+      if (account != null) {
+        await _checkCalendars();
+      }
+    } catch (error) {
+      debugPrint('Google sign-in failed: $error');
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Could not connect Google account. Check Android OAuth setup or retry. ($error)',
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _disconnectAccount() async {
+    setState(() => _busy = true);
+    try {
+      await widget.service.signOut();
+      if (!mounted) return;
+      setState(() {
+        _account = null;
+        _matchedCalendars = null;
+      });
+    } catch (error) {
+      debugPrint('Google sign-out failed: $error');
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not sign out. Please retry.')),
+      );
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _checkCalendars() async {
+    setState(() => _busy = true);
+    try {
+      final found = await widget.service.fetchAllowedCalendars();
+      if (!mounted) return;
+      setState(() => _matchedCalendars = found);
+    } catch (error) {
+      debugPrint('Calendar check failed: $error');
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not check calendars: $error')),
+      );
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final account = _account;
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('Google Calendar sync')),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          Container(
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: colors.surface,
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: colors.outlineVariant),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Account', style: Theme.of(context).textTheme.titleMedium),
+                const SizedBox(height: 6),
+                if (_loadingAccount)
+                  const Text('Checking Google sign-in...')
+                else if (account == null)
+                  const Text(
+                    'Not connected. Sign in to push reviewed schedules to your 4 Grid calendars.',
+                  )
+                else
+                  Text(
+                    account.displayName != null &&
+                            account.displayName!.isNotEmpty
+                        ? '${account.displayName} (${account.email})'
+                        : account.email,
+                  ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    if (account == null)
+                      FilledButton.icon(
+                        key: const Key('calendar-connect-account'),
+                        onPressed: _busy || _loadingAccount
+                            ? null
+                            : _connectAccount,
+                        icon: const Icon(Icons.login, size: 18),
+                        label: const Text('Connect Google account'),
+                      )
+                    else ...[
+                      OutlinedButton.icon(
+                        key: const Key('calendar-check-list'),
+                        onPressed: _busy ? null : _checkCalendars,
+                        icon: const Icon(Icons.refresh, size: 18),
+                        label: const Text('Check 4 calendars'),
+                      ),
+                      OutlinedButton(
+                        key: const Key('calendar-sign-out'),
+                        onPressed: _busy ? null : _disconnectAccount,
+                        child: const Text('Sign out'),
+                      ),
+                    ],
+                  ],
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 20),
+          Text(
+            'Allowed calendars',
+            style: Theme.of(context).textTheme.titleSmall,
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'Events are pushed only after review, with breaks excluded and location blank.',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+          const SizedBox(height: 12),
+          for (final entry in allowedCalendarNames.entries) ...[
+            Card(
+              elevation: 0,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+                side: BorderSide(color: colors.outlineVariant),
+              ),
+              child: ListTile(
+                leading: Icon(
+                  _matchedCalendars == null
+                      ? Icons.calendar_today_outlined
+                      : _matchedCalendars!.containsKey(entry.key)
+                      ? Icons.check_circle_outline
+                      : Icons.error_outline,
+                  color: _matchedCalendars == null
+                      ? colors.onSurfaceVariant
+                      : _matchedCalendars!.containsKey(entry.key)
+                      ? colors.secondary
+                      : colors.error,
+                ),
+                title: Text(entry.value),
+                subtitle: Text(
+                  _matchedCalendars == null
+                      ? 'Tap "Check 4 calendars" after connecting'
+                      : _matchedCalendars!.containsKey(entry.key)
+                      ? 'Matched (${_matchedCalendars![entry.key]!.id})'
+                      : 'Missing — create "${entry.value}" in Google Calendar',
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );
