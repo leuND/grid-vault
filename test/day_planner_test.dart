@@ -238,4 +238,33 @@ void main() {
       expect(plan.blocks[2].endMinutes, 615); // 10:15
     },
   );
+
+  test('keeps short break markers between synced pinned blocks with exact break gap', () {
+    final plan = buildDayPlan(
+      [
+        GridTask(
+          id: 1,
+          title: 'Synced task A',
+          kind: TaskKind.fixedClass,
+          date: day,
+          startMinutes: 480, // 08:00–09:00
+          durationMinutes: 60,
+        ),
+        GridTask(
+          id: 2,
+          title: 'Synced task B',
+          kind: TaskKind.fixedClass,
+          date: day,
+          startMinutes: 555, // 09:15–10:15
+          durationMinutes: 60,
+        ),
+      ],
+      settings: const PlannerSettings(dayStartMinutes: 480, breakMinutes: 15),
+    );
+
+    expect(plan.blocks, hasLength(3));
+    expect(plan.blocks[1].kind, ScheduleBlockKind.breakBlock);
+    expect(plan.blocks[1].startMinutes, 540);
+    expect(plan.blocks[1].endMinutes, 555);
+  });
 }

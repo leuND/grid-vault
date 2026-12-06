@@ -704,4 +704,56 @@ void main() {
       await directory.delete(recursive: true);
     }
   });
+
+  test('supports next-cycle deferral and limited cycle repetitions on rollover', () async {
+    final directory = await Directory.systemTemp.createTemp('cycle_store_v6_');
+    final store = CycleStore(databasePath: '${directory.path}/grid_vault.db');
+    try {
+      await store.save(
+        const CycleData(
+          funds: 500000,
+          commitments: [
+            Commitment(
+              category: 'Cloud',
+              amount: 44000,
+              cycle: CommitmentCycle.cycle1,
+              startsNextCycle: true,
+            ),
+            Commitment(
+              category: 'One-off repair',
+              amount: 50000,
+              cycle: CommitmentCycle.everyCycle,
+              remainingCycles: 1,
+            ),
+            Commitment(
+              category: 'Installment',
+              amount: 100000,
+              cycle: CommitmentCycle.everyCycle,
+              remainingCycles: 2,
+            ),
+          ],
+        ),
+        activeCycleNumber: 1,
+      );
+
+      final initial = await store.load();
+      // Cloud is deferred so it does not apply to current Cycle 1.
+      expect(reservedTotalForCycle(initial.commitments, cycleNumber: 1), 150000);
+
+      // Rollover to Cycle 2: One-off expires, Installment decrements to 1, Cloud activates for future Cycle 1.
+      final cycle2 = await store.startNewCycle(newFunds: 500000, activeCycleNumber: 2);
+      expect(cycle2.commitments.map((c) => c.category).toList(), ['Cloud', 'Installment']);
+      expect(cycle2.commitments[0].startsNextCycle, isFalse);
+      expect(cycle2.commitments[1].remainingCycles, 1);
+      expect(reservedTotalForCycle(cycle2.commitments, cycleNumber: 2), 100000);
+
+      // Rollover to next month's Cycle 1: Installment expires, Cloud now deducts 44k.
+      final nextCycle1 = await store.startNewCycle(newFunds: 500000, activeCycleNumber: 1);
+      expect(nextCycle1.commitments.map((c) => c.category).toList(), ['Cloud']);
+      expect(reservedTotalForCycle(nextCycle1.commitments, cycleNumber: 1), 44000);
+    } finally {
+      await store.close();
+      await directory.delete(recursive: true);
+    }
+  });
 }

@@ -152,6 +152,32 @@ DayPlan buildDayPlan(
     return (a.task?.id ?? 0).compareTo(b.task?.id ?? 0);
   });
 
+  // Restore short-break markers between synced/pinned blocks separated by an exact break gap.
+  if (settings.breakMinutes > 0 && blocks.length > 1) {
+    final withSyncedBreaks = <ScheduleBlock>[blocks.first];
+    for (var i = 1; i < blocks.length; i++) {
+      final prev = blocks[i - 1];
+      final next = blocks[i];
+      final bothPinned =
+          (prev.kind == ScheduleBlockKind.fixedClass ||
+              prev.kind == ScheduleBlockKind.externalEvent) &&
+          (next.kind == ScheduleBlockKind.fixedClass ||
+              next.kind == ScheduleBlockKind.externalEvent);
+      if (bothPinned && next.startMinutes - prev.endMinutes == settings.breakMinutes) {
+        withSyncedBreaks.add(
+          ScheduleBlock(
+            startMinutes: prev.endMinutes,
+            endMinutes: next.startMinutes,
+            title: 'Short break',
+            kind: ScheduleBlockKind.breakBlock,
+          ),
+        );
+      }
+      withSyncedBreaks.add(next);
+    }
+    return DayPlan(blocks: withSyncedBreaks, unscheduled: unscheduled);
+  }
+
   return DayPlan(blocks: blocks, unscheduled: unscheduled);
 }
 

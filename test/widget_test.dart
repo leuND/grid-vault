@@ -123,7 +123,7 @@ void main() {
     expect(find.text('Fix the commitment amounts above.'), findsOneWidget);
     await _ensureAndTap(tester, find.text('Save cycle'));
     expect(find.text('Enter a valid amount.'), findsNothing);
-    expect(find.byKey(const Key('cycle-funds')), findsOneWidget);
+    expect(find.text('Cycle settings'), findsOneWidget);
   });
 
   testWidgets('shows flexible cycle budgets as separate sliders', (

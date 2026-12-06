@@ -829,6 +829,10 @@ class _FullDaySchedulePageState extends State<_FullDaySchedulePage> {
   late List<GridTask> _tasks;
   late List<RemoteCalendarEvent> _externalEvents;
   bool _syncingCalendar = false;
+  int? _draggingTaskId;
+  int _dragBaseStartMinutes = 0;
+  double _dragDeltaPx = 0;
+  int? _dragPreviewStartMinutes;
 
   @override
   void initState() {
@@ -955,6 +959,31 @@ class _FullDaySchedulePageState extends State<_FullDaySchedulePage> {
       _tasks = _tasks.where((item) => item.id != task.id).toList();
       _externalEvents = widget.loadExternalEvents();
     });
+  }
+
+  Future<void> _handleEditTask(GridTask task, int plottedStartMinutes) async {
+    final updated = await showModalBottomSheet<GridTask>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => _AddTaskSheet(
+        initialDate: widget.date,
+        initialTask: task.startMinutes != null
+            ? task
+            : task.copyWith(startMinutes: plottedStartMinutes),
+      ),
+    );
+    if (updated == null || !mounted) return;
+    await widget.store.update(updated);
+    await _reloadDayTasks();
+  }
+
+  Future<void> _commitDrag(GridTask task, int newStartMinutes) async {
+    final updated = task.copyWith(
+      kind: TaskKind.fixedClass,
+      startMinutes: newStartMinutes,
+    );
+    await widget.store.update(updated);
+    await _reloadDayTasks();
   }
 
   @override
@@ -1092,43 +1121,124 @@ class _FullDaySchedulePageState extends State<_FullDaySchedulePage> {
 
     final task = block.task!;
     final isFixed = block.kind == ScheduleBlockKind.fixedClass;
-    final subtitle = isFixed
+    final isDragging = _draggingTaskId == task.id;
+    final displayStart = isDragging && _dragPreviewStartMinutes != null
+        ? _dragPreviewStartMinutes!
+        : block.startMinutes;
+    final displayRange = formatTimeRange(
+      displayStart,
+      displayStart + task.durationMinutes,
+    );
+    final subtitle = isDragging
+        ? 'Release to move to ${formatMinutes24h(displayStart)}'
+        : isFixed
         ? 'Fixed class · ${task.durationMinutes}m'
         : 'Focus session · ${task.durationMinutes}m';
 
-    return Container(
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 140),
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
       decoration: BoxDecoration(
-        border: Border.all(color: colors.outlineVariant),
+        color: isDragging ? colors.primaryContainer.withValues(alpha: 0.45) : null,
+        border: Border.all(
+          color: isDragging ? colors.primary : colors.outlineVariant,
+          width: isDragging ? 1.5 : 1,
+        ),
         borderRadius: BorderRadius.circular(14),
       ),
       child: Row(
         children: [
+          GestureDetector(
+            key: Key('schedule-task-drag-${task.id}'),
+            behavior: HitTestBehavior.opaque,
+            onVerticalDragStart: (_) {
+              setState(() {
+                _draggingTaskId = task.id;
+                _dragBaseStartMinutes = block.startMinutes;
+                _dragDeltaPx = 0;
+                _dragPreviewStartMinutes = block.startMinutes;
+              });
+            },
+            onVerticalDragUpdate: (details) {
+              if (_draggingTaskId != task.id) return;
+              _dragDeltaPx += details.delta.dy;
+              final stepShift = (_dragDeltaPx / 18).round() * 15;
+              final maxStart = widget.plannerSettings.allowPastMidnight
+                  ? 1680
+                  : (1440 - task.durationMinutes).clamp(0, 1425);
+              final nextStart = (_dragBaseStartMinutes + stepShift).clamp(
+                0,
+                maxStart,
+              );
+              if (nextStart != _dragPreviewStartMinutes) {
+                setState(() => _dragPreviewStartMinutes = nextStart);
+              }
+            },
+            onVerticalDragEnd: (_) {
+              final target = _dragPreviewStartMinutes;
+              final moved = target != null && target != _dragBaseStartMinutes;
+              setState(() {
+                _draggingTaskId = null;
+                _dragPreviewStartMinutes = null;
+                _dragDeltaPx = 0;
+              });
+              if (moved) {
+                _commitDrag(task, target);
+              }
+            },
+            onVerticalDragCancel: () {
+              setState(() {
+                _draggingTaskId = null;
+                _dragPreviewStartMinutes = null;
+                _dragDeltaPx = 0;
+              });
+            },
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+              child: Icon(
+                Icons.drag_indicator,
+                size: 20,
+                color: isDragging ? colors.primary : colors.onSurfaceVariant,
+              ),
+            ),
+          ),
           Checkbox(
             key: Key('schedule-task-done-${task.id}'),
             value: task.isDone,
             onChanged: (value) => _handleToggle(task, value ?? false),
           ),
           Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  timeRange,
-                  style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                    color: isFixed ? colors.primary : colors.secondary,
-                  ),
+            child: InkWell(
+              key: Key('schedule-task-edit-${task.id}'),
+              borderRadius: BorderRadius.circular(8),
+              onTap: () => _handleEditTask(task, block.startMinutes),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 2),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      displayRange,
+                      style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                        color: isDragging || isFixed
+                            ? colors.primary
+                            : colors.secondary,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      task.title,
+                      style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                        decoration: task.isDone
+                            ? TextDecoration.lineThrough
+                            : null,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(subtitle, style: Theme.of(context).textTheme.bodySmall),
+                  ],
                 ),
-                const SizedBox(height: 2),
-                Text(
-                  task.title,
-                  style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                    decoration: task.isDone ? TextDecoration.lineThrough : null,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Text(subtitle, style: Theme.of(context).textTheme.bodySmall),
-              ],
+              ),
             ),
           ),
           IconButton(

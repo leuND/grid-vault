@@ -267,6 +267,8 @@ class _CycleSettingsPageState extends State<CycleSettingsPage> {
             category: entry.category,
             amount: formatRupiah(entry.amount),
             cycle: entry.cycle,
+            startsNextCycle: entry.startsNextCycle,
+            remainingCycles: entry.remainingCycles,
           ),
         )
         .toList();
@@ -293,6 +295,7 @@ class _CycleSettingsPageState extends State<CycleSettingsPage> {
 
   Iterable<_CommitmentInput> get _activeEntries sync* {
     for (final entry in _commitments) {
+      if (entry.startsNextCycle) continue;
       final applies = switch (entry.cycle) {
         CommitmentCycle.everyCycle => true,
         CommitmentCycle.cycle1 => widget.activeCycleNumber == 1,
@@ -401,6 +404,8 @@ class _CycleSettingsPageState extends State<CycleSettingsPage> {
             amount: parseRupiah(entry.amountController.text)!,
             kind: CommitmentKind.fixedCommitment,
             cycle: entry.cycle,
+            startsNextCycle: entry.startsNextCycle,
+            remainingCycles: entry.remainingCycles,
           ),
         for (final entry in _jagoPockets)
           Commitment(
@@ -644,11 +649,14 @@ class _CycleSettingsPageState extends State<CycleSettingsPage> {
     int? funds,
     int? reservedTotal,
   ) {
-    final appliesThisCycle = switch (entry.cycle) {
-      CommitmentCycle.everyCycle => true,
-      CommitmentCycle.cycle1 => widget.activeCycleNumber == 1,
-      CommitmentCycle.cycle2 => widget.activeCycleNumber == 2,
-    };
+    final appliesThisCycle =
+        !entry.startsNextCycle &&
+        switch (entry.cycle) {
+          CommitmentCycle.everyCycle => true,
+          CommitmentCycle.cycle1 => widget.activeCycleNumber == 1,
+          CommitmentCycle.cycle2 => widget.activeCycleNumber == 2,
+        };
+    final repeatCount = entry.remainingCycles;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -667,6 +675,8 @@ class _CycleSettingsPageState extends State<CycleSettingsPage> {
         const SizedBox(height: 4),
         Wrap(
           spacing: 8,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
           children: [
             for (final cycleOption in CommitmentCycle.values)
               ChoiceChip(
@@ -683,6 +693,96 @@ class _CycleSettingsPageState extends State<CycleSettingsPage> {
               ),
           ],
         ),
+        const SizedBox(height: 4),
+        Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            FilterChip(
+              key: Key('commitment-next-cycle-$index'),
+              label: const Text('Next cycle'),
+              visualDensity: VisualDensity.compact,
+              selected: entry.startsNextCycle,
+              onSelected: (selected) {
+                setState(() {
+                  entry.startsNextCycle = selected;
+                  _saveError = null;
+                });
+              },
+            ),
+            ChoiceChip(
+              key: Key('commitment-repeat-$index-recurring'),
+              label: const Text('Recurring'),
+              visualDensity: VisualDensity.compact,
+              selected: repeatCount == null,
+              onSelected: (_) {
+                setState(() {
+                  entry.remainingCycles = null;
+                  _saveError = null;
+                });
+              },
+            ),
+            ChoiceChip(
+              key: Key('commitment-repeat-$index-once'),
+              label: const Text('Once'),
+              visualDensity: VisualDensity.compact,
+              selected: repeatCount == 1,
+              onSelected: (_) {
+                setState(() {
+                  entry.remainingCycles = 1;
+                  _saveError = null;
+                });
+              },
+            ),
+            ChoiceChip(
+              key: Key('commitment-repeat-$index-custom'),
+              label: Text(
+                repeatCount != null && repeatCount >= 2
+                    ? '$repeatCount×'
+                    : 'N cycles',
+              ),
+              visualDensity: VisualDensity.compact,
+              selected: repeatCount != null && repeatCount >= 2,
+              onSelected: (_) {
+                setState(() {
+                  entry.remainingCycles =
+                      repeatCount != null && repeatCount >= 2 ? repeatCount : 2;
+                  _saveError = null;
+                });
+              },
+            ),
+            if (repeatCount != null && repeatCount >= 2) ...[
+              IconButton(
+                key: Key('commitment-repeat-dec-$index'),
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.remove, size: 18),
+                tooltip: 'Fewer cycles',
+                onPressed: repeatCount <= 2
+                    ? null
+                    : () => setState(() => entry.remainingCycles = repeatCount - 1),
+              ),
+              IconButton(
+                key: Key('commitment-repeat-inc-$index'),
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.add, size: 18),
+                tooltip: 'More cycles',
+                onPressed: () =>
+                    setState(() => entry.remainingCycles = repeatCount + 1),
+              ),
+            ],
+          ],
+        ),
+        if (entry.startsNextCycle)
+          Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: Text(
+              "Starts next cycle — won't deduct now.",
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: Theme.of(context).colorScheme.primary,
+              ),
+            ),
+          ),
       ],
     );
   }
@@ -1361,12 +1461,16 @@ class _CommitmentInput {
     required String category,
     required String amount,
     this.cycle = CommitmentCycle.everyCycle,
+    this.startsNextCycle = false,
+    this.remainingCycles,
   }) : categoryController = TextEditingController(text: category),
        amountController = TextEditingController(text: amount);
 
   final TextEditingController categoryController;
   final TextEditingController amountController;
   CommitmentCycle cycle;
+  bool startsNextCycle;
+  int? remainingCycles;
 
   void dispose() {
     categoryController.dispose();

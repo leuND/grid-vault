@@ -11,14 +11,19 @@ class Commitment {
     required this.amount,
     this.kind = CommitmentKind.fixedCommitment,
     this.cycle = CommitmentCycle.everyCycle,
+    this.startsNextCycle = false,
+    this.remainingCycles,
   });
 
   final String category;
   final int amount;
   final CommitmentKind kind;
   final CommitmentCycle cycle;
+  final bool startsNextCycle;
+  final int? remainingCycles;
 
   bool appliesToCycle(int cycleNumber) {
+    if (startsNextCycle) return false;
     return switch (cycle) {
       CommitmentCycle.everyCycle => true,
       CommitmentCycle.cycle1 => cycleNumber == 1,
@@ -98,7 +103,7 @@ class CycleStore {
         databasePath ?? join(await getDatabasesPath(), 'grid_vault.db');
     _database = await openDatabase(
       path,
-      version: 5,
+      version: 6,
       onConfigure: (db) => db.execute('PRAGMA foreign_keys = ON'),
       onCreate: _createSchema,
       onUpgrade: _upgradeSchema,
@@ -121,6 +126,8 @@ class CycleStore {
       'category TEXT NOT NULL, amount INTEGER NOT NULL, '
       "kind TEXT NOT NULL DEFAULT 'fixedCommitment', "
       "cycle_scope TEXT NOT NULL DEFAULT 'everyCycle', "
+      'starts_next_cycle INTEGER NOT NULL DEFAULT 0, '
+      'remaining_cycles INTEGER, '
       'position INTEGER NOT NULL)',
     );
     await _createBudgetSchema(db);
@@ -213,6 +220,23 @@ class CycleStore {
         );
       }
     }
+    if (oldVersion < 6) {
+      final commitmentColumns = await db.rawQuery(
+        'PRAGMA table_info(commitments)',
+      );
+      if (!commitmentColumns.any((col) => col['name'] == 'starts_next_cycle')) {
+        await db.execute(
+          'ALTER TABLE commitments '
+          'ADD COLUMN starts_next_cycle INTEGER NOT NULL DEFAULT 0',
+        );
+      }
+      if (!commitmentColumns.any((col) => col['name'] == 'remaining_cycles')) {
+        await db.execute(
+          'ALTER TABLE commitments '
+          'ADD COLUMN remaining_cycles INTEGER',
+        );
+      }
+    }
   }
 
   Future<CycleData> load() async {
@@ -245,6 +269,8 @@ class CycleStore {
               amount: row['amount'] as int,
               kind: _parseCommitmentKind(row['kind']),
               cycle: _parseCommitmentCycle(row['cycle_scope']),
+              startsNextCycle: ((row['starts_next_cycle'] as int?) ?? 0) != 0,
+              remainingCycles: row['remaining_cycles'] as int?,
             ),
           )
           .toList(),
@@ -390,6 +416,8 @@ class CycleStore {
           'amount': commitment.amount,
           'kind': commitment.kind.name,
           'cycle_scope': commitment.cycle.name,
+          'starts_next_cycle': commitment.startsNextCycle ? 1 : 0,
+          'remaining_cycles': commitment.remainingCycles,
           'position': index,
         });
       }
@@ -470,12 +498,13 @@ class CycleStore {
       final funds = cycleRows.first['funds'] as int;
       final commitmentRows = await transaction.query(
         'commitments',
-        columns: ['amount', 'cycle_scope'],
+        columns: ['amount', 'cycle_scope', 'starts_next_cycle'],
       );
       final reserved = _sum(
         commitmentRows
             .where(
               (row) =>
+                  ((row['starts_next_cycle'] as int?) ?? 0) == 0 &&
                   _appliesCycleScope(row['cycle_scope'], activeCycleNumber),
             )
             .map((row) => row['amount'] as int),
@@ -548,18 +577,55 @@ class CycleStore {
       if (cycleRows.isEmpty) {
         throw StateError('Cycle has not been set up.');
       }
+      final previousCycleNumber = activeCycleNumber == 1 ? 2 : 1;
       final commitmentRows = await transaction.query(
         'commitments',
-        columns: ['amount', 'cycle_scope'],
+        columns: [
+          'id',
+          'amount',
+          'cycle_scope',
+          'starts_next_cycle',
+          'remaining_cycles',
+        ],
       );
-      final reserved = _sum(
-        commitmentRows
-            .where(
-              (row) =>
-                  _appliesCycleScope(row['cycle_scope'], activeCycleNumber),
-            )
-            .map((row) => row['amount'] as int),
-      );
+      var reserved = 0;
+      for (final row in commitmentRows) {
+        final id = row['id'] as int;
+        final amount = row['amount'] as int;
+        final scope = row['cycle_scope'];
+        final startsNext = ((row['starts_next_cycle'] as int?) ?? 0) != 0;
+        final remaining = row['remaining_cycles'] as int?;
+
+        var keep = true;
+        if (startsNext) {
+          await transaction.update(
+            'commitments',
+            {'starts_next_cycle': 0},
+            where: 'id = ?',
+            whereArgs: [id],
+          );
+        } else if (remaining != null &&
+            _appliesCycleScope(scope, previousCycleNumber)) {
+          if (remaining <= 1) {
+            await transaction.delete(
+              'commitments',
+              where: 'id = ?',
+              whereArgs: [id],
+            );
+            keep = false;
+          } else {
+            await transaction.update(
+              'commitments',
+              {'remaining_cycles': remaining - 1},
+              where: 'id = ?',
+              whereArgs: [id],
+            );
+          }
+        }
+        if (keep && _appliesCycleScope(scope, activeCycleNumber)) {
+          reserved = _sum([reserved, amount]);
+        }
+      }
       if (reserved > newFunds) {
         throw ArgumentError(
           'New cycle funds must cover existing fixed commitments.',
