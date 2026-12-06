@@ -15,6 +15,7 @@ class _GridDashboardState extends State<GridDashboard> {
   late final bool _ownsStore;
   List<GridTask> _tasks = const [];
   late DateTime _selectedDate;
+  int _weekOffset = 0;
 
   @override
   void initState() {
@@ -36,6 +37,25 @@ class _GridDashboardState extends State<GridDashboard> {
   DateTime _today() {
     final now = DateTime.now();
     return DateTime(now.year, now.month, now.day);
+  }
+
+  DateTime _mondayOfWeek(DateTime date) {
+    final normalized = DateTime(date.year, date.month, date.day);
+    return DateTime(
+      normalized.year,
+      normalized.month,
+      normalized.day - (normalized.weekday - 1),
+    );
+  }
+
+  int _weekDifference(DateTime fromMonday, DateTime toMonday) {
+    final fromUtc = DateTime.utc(
+      fromMonday.year,
+      fromMonday.month,
+      fromMonday.day,
+    );
+    final toUtc = DateTime.utc(toMonday.year, toMonday.month, toMonday.day);
+    return toUtc.difference(fromUtc).inDays ~/ 7;
   }
 
   Future<void> _loadTasks() async {
@@ -60,8 +80,30 @@ class _GridDashboardState extends State<GridDashboard> {
       builder: (context) => _AddTaskSheet(initialDate: _selectedDate),
     );
     if (newTask == null) return;
-    await _store.add(newTask);
-    await _loadTasks();
+    try {
+      final saved = await _store.add(newTask);
+      await _loadTasks();
+      if (!mounted) return;
+      final todayMonday = _mondayOfWeek(_today());
+      final savedMonday = _mondayOfWeek(saved.date);
+      setState(() {
+        _selectedDate = saved.date;
+        _weekOffset = _weekDifference(todayMonday, savedMonday);
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Saved "${saved.title}" for ${_formatShortDate(saved.date)}',
+          ),
+        ),
+      );
+    } catch (error) {
+      debugPrint('Failed to save task: $error');
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not save task. Please retry.')),
+      );
+    }
   }
 
   Future<void> _toggleDone(GridTask task, bool isDone) async {
@@ -99,7 +141,26 @@ class _GridDashboardState extends State<GridDashboard> {
     final today = _today();
     final todayTasks = _tasksForDate(today);
     final selectedTasks = _tasksForDate(_selectedDate);
+    final upcomingTasks =
+        _tasks.where((task) => task.date.isAfter(_selectedDate)).toList()
+          ..sort((a, b) {
+            final dateCompare = a.date.compareTo(b.date);
+            if (dateCompare != 0) return dateCompare;
+            return _compareTasks(a, b);
+          });
     final isSelectedToday = _selectedDate == today;
+    final todayMonday = _mondayOfWeek(today);
+    final visibleMonday = DateTime(
+      todayMonday.year,
+      todayMonday.month,
+      todayMonday.day + _weekOffset * 7,
+    );
+    final visibleSunday = DateTime(
+      visibleMonday.year,
+      visibleMonday.month,
+      visibleMonday.day + 6,
+    );
+    final datesWithTasks = _tasks.map((task) => task.date).toSet();
 
     return ListView(
       padding: const EdgeInsets.all(20),
@@ -115,7 +176,7 @@ class _GridDashboardState extends State<GridDashboard> {
         _TodayPreview(
           colors: colors,
           tasks: todayTasks,
-          onTap: () => _openSchedulePage(_selectedDate, isSelectedToday),
+          onTap: () => _openSchedulePage(today, true),
         ),
         const SizedBox(height: 28),
         Row(
@@ -151,19 +212,70 @@ class _GridDashboardState extends State<GridDashboard> {
             style: Theme.of(context).textTheme.bodyMedium,
           ),
         ],
+        if (upcomingTasks.isNotEmpty) ...[
+          const SizedBox(height: 16),
+          Text(
+            'Upcoming',
+            key: const Key('grid-upcoming-header'),
+            style: Theme.of(context).textTheme.titleSmall
+                ?.copyWith(color: colors.onSurfaceVariant),
+          ),
+          const SizedBox(height: 8),
+          for (var index = 0; index < upcomingTasks.length; index++) ...[
+            if (index > 0) const SizedBox(height: 8),
+            _TaskListTile(
+              task: upcomingTasks[index],
+              colors: colors,
+              showDate: true,
+              checkboxKey: Key('upcoming-task-done-${upcomingTasks[index].id}'),
+              deleteKey: Key('upcoming-task-delete-${upcomingTasks[index].id}'),
+              onToggleDone: (value) => _toggleDone(upcomingTasks[index], value),
+              onDelete: () => _deleteTask(upcomingTasks[index]),
+            ),
+          ],
+        ],
         const SizedBox(height: 28),
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
             Text('Calendar', style: Theme.of(context).textTheme.titleLarge),
-            Text('This week', style: Theme.of(context).textTheme.bodyMedium),
+            Flexible(
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    key: const Key('grid-prev-week'),
+                    icon: const Icon(Icons.chevron_left),
+                    tooltip: 'Previous week',
+                    onPressed: () => setState(() => _weekOffset--),
+                  ),
+                  Flexible(
+                    child: Text(
+                      _weekOffset == 0
+                          ? 'This week'
+                          : '${_formatMonthDay(visibleMonday)} – ${_formatMonthDay(visibleSunday)}',
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodyMedium,
+                    ),
+                  ),
+                  IconButton(
+                    key: const Key('grid-next-week'),
+                    icon: const Icon(Icons.chevron_right),
+                    tooltip: 'Next week',
+                    onPressed: () => setState(() => _weekOffset++),
+                  ),
+                ],
+              ),
+            ),
           ],
         ),
         const SizedBox(height: 12),
         _WeekPreview(
           colors: colors,
           today: today,
+          monday: visibleMonday,
           selectedDate: _selectedDate,
+          datesWithTasks: datesWithTasks,
           onSelectDate: (date) {
             setState(() {
               _selectedDate = date;
@@ -417,6 +529,7 @@ class _TaskListTile extends StatelessWidget {
     required this.deleteKey,
     required this.onToggleDone,
     required this.onDelete,
+    this.showDate = false,
   });
 
   final GridTask task;
@@ -425,6 +538,7 @@ class _TaskListTile extends StatelessWidget {
   final Key deleteKey;
   final ValueChanged<bool> onToggleDone;
   final VoidCallback onDelete;
+  final bool showDate;
 
   @override
   Widget build(BuildContext context) {
@@ -453,7 +567,7 @@ class _TaskListTile extends StatelessWidget {
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  _formatDetailMeta(task),
+                  _formatDetailMeta(task, showDate: showDate),
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
               ],
@@ -665,29 +779,21 @@ class _WeekPreview extends StatelessWidget {
   const _WeekPreview({
     required this.colors,
     required this.today,
+    required this.monday,
     required this.selectedDate,
+    required this.datesWithTasks,
     required this.onSelectDate,
   });
 
   final ColorScheme colors;
   final DateTime today;
+  final DateTime monday;
   final DateTime selectedDate;
+  final Set<DateTime> datesWithTasks;
   final ValueChanged<DateTime> onSelectDate;
-
-  static const _weekdayLabels = [
-    'Mon',
-    'Tue',
-    'Wed',
-    'Thu',
-    'Fri',
-    'Sat',
-    'Sun',
-  ];
 
   @override
   Widget build(BuildContext context) {
-    final monday = today.subtract(Duration(days: today.weekday - 1));
-
     return Container(
       key: const Key('grid-calendar-preview'),
       padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 8),
@@ -697,16 +803,21 @@ class _WeekPreview extends StatelessWidget {
       ),
       child: Row(
         children: [
-          for (var index = 0; index < _weekdayLabels.length; index++)
+          for (var index = 0; index < _weekdayNames.length; index++)
             Expanded(
               child: Builder(
                 builder: (context) {
-                  final date = monday.add(Duration(days: index));
+                  final date = DateTime(
+                    monday.year,
+                    monday.month,
+                    monday.day + index,
+                  );
                   return _DayPreview(
-                    label: _weekdayLabels[index],
+                    label: _weekdayNames[index],
                     date: date,
                     isToday: date == today,
                     isSelected: date == selectedDate,
+                    hasTasks: datesWithTasks.contains(date),
                     colors: colors,
                     onTap: () => onSelectDate(date),
                   );
@@ -725,6 +836,7 @@ class _DayPreview extends StatelessWidget {
     required this.date,
     required this.isToday,
     required this.isSelected,
+    required this.hasTasks,
     required this.colors,
     required this.onTap,
   });
@@ -733,6 +845,7 @@ class _DayPreview extends StatelessWidget {
   final DateTime date;
   final bool isToday;
   final bool isSelected;
+  final bool hasTasks;
   final ColorScheme colors;
   final VoidCallback onTap;
 
@@ -776,6 +889,17 @@ class _DayPreview extends StatelessWidget {
                     ),
                   ),
                 ),
+                const SizedBox(height: 4),
+                hasTasks
+                    ? Container(
+                        width: 5,
+                        height: 5,
+                        decoration: BoxDecoration(
+                          color: colors.secondary,
+                          shape: BoxShape.circle,
+                        ),
+                      )
+                    : const SizedBox(width: 5, height: 5),
               ],
             ),
           ),
@@ -809,28 +933,34 @@ String _formatPreviewMeta(GridTask task) {
   return '${task.durationMinutes}m';
 }
 
-String _formatDetailMeta(GridTask task) {
-  if (task.kind == TaskKind.fixedClass) {
-    return 'Fixed class · ${_formatMinutes(task.startMinutes ?? 0)} · ${task.durationMinutes}m';
-  }
-  return 'Flexible task · ${task.durationMinutes}m';
+const _weekdayNames = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+const _monthNames = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+];
+
+String _formatDetailMeta(GridTask task, {bool showDate = false}) {
+  final detail = task.kind == TaskKind.fixedClass
+      ? 'Fixed class · ${_formatMinutes(task.startMinutes ?? 0)} · ${task.durationMinutes}m'
+      : 'Flexible task · ${task.durationMinutes}m';
+  if (!showDate) return detail;
+  return '${_formatShortDate(task.date)} · $detail';
+}
+
+String _formatMonthDay(DateTime date) {
+  return '${_monthNames[date.month - 1]} ${date.day}';
 }
 
 String _formatShortDate(DateTime date) {
-  const weekdays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-  const months = [
-    'Jan',
-    'Feb',
-    'Mar',
-    'Apr',
-    'May',
-    'Jun',
-    'Jul',
-    'Aug',
-    'Sep',
-    'Oct',
-    'Nov',
-    'Dec',
-  ];
-  return '${weekdays[date.weekday - 1]}, ${months[date.month - 1]} ${date.day}';
+  return '${_weekdayNames[date.weekday - 1]}, ${_formatMonthDay(date)}';
 }

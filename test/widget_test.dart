@@ -1,7 +1,9 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:grid_vault/app_theme.dart';
 import 'package:grid_vault/cycle_store.dart';
 import 'package:grid_vault/main.dart';
+import 'package:grid_vault/settings_page.dart';
 
 void main() {
   testWidgets('formats amounts, totals commitments and saves the cycle', (
@@ -62,7 +64,8 @@ void main() {
 
     await tester.pumpWidget(
       MaterialApp(
-        home: VaultPage(key: UniqueKey(), store: store),
+        theme: buildLabBenchTheme(),
+        home: _VaultWithSettingsHarness(key: UniqueKey(), store: store),
       ),
     );
     await tester.pumpAndSettle();
@@ -72,7 +75,9 @@ void main() {
       '250.000',
     );
 
-    await tester.tap(find.byKey(const Key('vault-settings-button')));
+    await tester.tap(find.byKey(const Key('app-settings-button')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('settings-vault-cycle')));
     await tester.pumpAndSettle();
     expect(find.text('Rent'), findsOneWidget);
     expect(
@@ -299,10 +304,17 @@ void main() {
           ],
         ),
       );
-      await tester.pumpWidget(MaterialApp(home: VaultPage(store: store)));
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildLabBenchTheme(),
+          home: _VaultWithSettingsHarness(store: store),
+        ),
+      );
       await tester.pumpAndSettle();
 
-      await tester.tap(find.byKey(const Key('vault-settings-button')));
+      await tester.tap(find.byKey(const Key('app-settings-button')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings-vault-cycle')));
       await tester.pumpAndSettle();
 
       await tester.enterText(
@@ -333,6 +345,8 @@ void main() {
       await tester.pump();
 
       await _ensureAndTap(tester, find.text('Save cycle'));
+      await tester.pageBack();
+      await tester.pumpAndSettle();
 
       expect(
         tester
@@ -545,6 +559,115 @@ void main() {
       );
     },
   );
+
+  testWidgets(
+    'SettingsPage shows Vault and Grid sections and invokes onVaultSaved',
+    (tester) async {
+      final store = _MemoryCycleStore();
+      var savedCount = 0;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildLabBenchTheme(),
+          home: SettingsPage(
+            cycleStore: store,
+            onVaultSaved: () => savedCount++,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Settings'), findsOneWidget);
+      expect(find.text('Vault'), findsOneWidget);
+      expect(find.text('Grid'), findsOneWidget);
+      expect(find.text('Cycle & fixed commitments'), findsOneWidget);
+
+      for (final title in [
+        'Cycle dates & H-1 rules',
+        'Google Calendar sync',
+        'Work hours & late-night mode',
+        'Duration presets',
+      ]) {
+        final tileFinder = find.ancestor(
+          of: find.text(title),
+          matching: find.byType(ListTile),
+        );
+        expect(tileFinder, findsOneWidget);
+        expect(tester.widget<ListTile>(tileFinder).enabled, isFalse);
+      }
+
+      await tester.tap(find.byKey(const Key('settings-vault-cycle')));
+      await tester.pumpAndSettle();
+
+      await _ensureAndEnterText(
+        tester,
+        find.byKey(const Key('cycle-funds')),
+        '500000',
+      );
+      await _ensureAndTap(tester, find.text('Save cycle'));
+
+      expect(savedCount, 1);
+    },
+  );
+
+  test('buildLabBenchTheme uses Lab Bench palette colors', () {
+    final theme = buildLabBenchTheme();
+
+    expect(theme.colorScheme.brightness, Brightness.light);
+    expect(theme.colorScheme.primary, LabBenchColors.deepIndigo);
+    expect(theme.colorScheme.surface, LabBenchColors.labPaper);
+    expect(theme.scaffoldBackgroundColor, LabBenchColors.labPaper);
+    expect(theme.appBarTheme.backgroundColor, LabBenchColors.labPaper);
+    expect(theme.cardTheme.color, LabBenchColors.cardSurface);
+    expect(
+      theme.navigationBarTheme.backgroundColor,
+      LabBenchColors.cardSurface,
+    );
+  });
+}
+
+class _VaultWithSettingsHarness extends StatefulWidget {
+  const _VaultWithSettingsHarness({super.key, required this.store});
+
+  final CycleStore store;
+
+  @override
+  State<_VaultWithSettingsHarness> createState() =>
+      _VaultWithSettingsHarnessState();
+}
+
+class _VaultWithSettingsHarnessState extends State<_VaultWithSettingsHarness> {
+  int _reloadToken = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        actions: [
+          IconButton(
+            key: const Key('app-settings-button'),
+            icon: const Icon(Icons.settings_outlined),
+            tooltip: 'Settings',
+            onPressed: () {
+              Navigator.of(context).push<void>(
+                MaterialPageRoute(
+                  builder: (_) => SettingsPage(
+                    cycleStore: widget.store,
+                    onVaultSaved: () {
+                      if (mounted) {
+                        setState(() => _reloadToken++);
+                      }
+                    },
+                  ),
+                ),
+              );
+            },
+          ),
+        ],
+      ),
+      body: VaultPage(store: widget.store, reloadToken: _reloadToken),
+    );
+  }
 }
 
 class _MemoryCycleStore extends CycleStore {

@@ -50,6 +50,32 @@ class _MemoryTaskStore extends TaskStore {
   Future<void> close() async {}
 }
 
+class _FailingAddTaskStore extends _MemoryTaskStore {
+  @override
+  Future<GridTask> add(GridTask task) async {
+    throw StateError('Simulated write failure');
+  }
+}
+
+String _formatTestShortDate(DateTime date) {
+  const weekdays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+  const months = [
+    'Jan',
+    'Feb',
+    'Mar',
+    'Apr',
+    'May',
+    'Jun',
+    'Jul',
+    'Aug',
+    'Sep',
+    'Oct',
+    'Nov',
+    'Dec',
+  ];
+  return '${weekdays[date.weekday - 1]}, ${months[date.month - 1]} ${date.day}';
+}
+
 void main() {
   testWidgets('shows an empty Today preview and opens the full schedule', (
     tester,
@@ -249,7 +275,12 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Today study block'), findsNWidgets(2));
-    expect(find.text('Other day seminar'), findsNothing);
+    expect(find.byKey(const Key('task-done-2')), findsNothing);
+    if (otherDay.isAfter(today)) {
+      expect(find.byKey(const Key('upcoming-task-done-2')), findsOneWidget);
+    } else {
+      expect(find.text('Other day seminar'), findsNothing);
+    }
 
     final otherDayFinder = find.byKey(Key('grid-day-${otherDay.day}'));
     await tester.scrollUntilVisible(
@@ -262,8 +293,142 @@ void main() {
     await tester.tap(otherDayFinder);
     await tester.pumpAndSettle();
 
-    // Today preview keeps today's task; Tasks list switches to otherDay's task.
-    expect(find.text('Today study block'), findsOneWidget);
+    // Tasks list switches to otherDay's task; Today preview keeps today's task.
+    expect(find.byKey(const Key('task-done-1')), findsNothing);
+    expect(find.byKey(const Key('task-done-2')), findsOneWidget);
     expect(find.text('Other day seminar'), findsOneWidget);
+    if (today.isAfter(otherDay)) {
+      expect(find.byKey(const Key('upcoming-task-done-1')), findsOneWidget);
+      expect(find.text('Today study block'), findsNWidgets(2));
+    } else {
+      expect(find.byKey(const Key('upcoming-task-done-1')), findsNothing);
+      expect(find.text('Today study block'), findsOneWidget);
+    }
+
+    // Tapping the Today card always opens Today's schedule.
+    await tester.scrollUntilVisible(
+      find.byKey(const Key('grid-today-preview')),
+      -200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.ensureVisible(find.byKey(const Key('grid-today-preview')));
+    await tester.tap(find.byKey(const Key('grid-today-preview')));
+    await tester.pumpAndSettle();
+
+    expect(find.text("Today's schedule"), findsOneWidget);
+    expect(find.text('Today study block'), findsOneWidget);
+    expect(find.text('Other day seminar'), findsNothing);
+  });
+
+  testWidgets('shows upcoming tasks with dates and navigates weeks', (
+    tester,
+  ) async {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final tomorrow = DateTime(today.year, today.month, today.day + 1);
+    final later = DateTime(today.year, today.month, today.day + 12);
+    final todayMonday = DateTime(
+      today.year,
+      today.month,
+      today.day - (today.weekday - 1),
+    );
+    final nextMonday = DateTime(
+      todayMonday.year,
+      todayMonday.month,
+      todayMonday.day + 7,
+    );
+    final nextSunday = DateTime(
+      nextMonday.year,
+      nextMonday.month,
+      nextMonday.day + 6,
+    );
+
+    final store = _MemoryTaskStore([
+      GridTask(
+        id: 2,
+        title: 'CAD Assignment',
+        kind: TaskKind.flexibleTask,
+        date: later,
+        durationMinutes: 120,
+      ),
+      GridTask(
+        id: 1,
+        title: 'FM',
+        kind: TaskKind.fixedClass,
+        date: tomorrow,
+        startMinutes: 930,
+        durationMinutes: 110,
+      ),
+    ]);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: GridDashboard(store: store)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('grid-upcoming-header')), findsOneWidget);
+    expect(find.text('Upcoming'), findsOneWidget);
+    expect(find.text('FM'), findsOneWidget);
+    expect(find.text('CAD Assignment'), findsOneWidget);
+    expect(
+      find.text(
+        '${_formatTestShortDate(tomorrow)} · Fixed class · 15:30 · 110m',
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.text('${_formatTestShortDate(later)} · Flexible task · 120m'),
+      findsOneWidget,
+    );
+
+    await tester.ensureVisible(find.byKey(const Key('upcoming-task-done-1')));
+    await tester.tap(find.byKey(const Key('upcoming-task-done-1')));
+    await tester.pumpAndSettle();
+    expect((await store.loadAll()).firstWhere((t) => t.id == 1).isDone, isTrue);
+
+    final nextWeekFinder = find.byKey(const Key('grid-next-week'));
+    await tester.scrollUntilVisible(
+      nextWeekFinder,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.ensureVisible(nextWeekFinder);
+    await tester.pumpAndSettle();
+
+    expect(find.text('This week'), findsOneWidget);
+    await tester.tap(nextWeekFinder);
+    await tester.pumpAndSettle();
+
+    expect(find.text('This week'), findsNothing);
+    expect(find.byKey(Key('grid-day-${nextMonday.day}')), findsOneWidget);
+    expect(find.byKey(Key('grid-day-${nextSunday.day}')), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('grid-prev-week')));
+    await tester.pumpAndSettle();
+    expect(find.text('This week'), findsOneWidget);
+  });
+
+  testWidgets('shows a retry snackbar if saving a task fails', (tester) async {
+    final store = _FailingAddTaskStore();
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: GridDashboard(store: store)),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const Key('grid-add-task')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const Key('task-title-input')),
+      'Blocked task',
+    );
+    await tester.tap(find.byKey(const Key('save-task-button')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Could not save task. Please retry.'), findsOneWidget);
   });
 }
