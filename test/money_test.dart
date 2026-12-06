@@ -6,6 +6,9 @@ void main() {
   group('Rupiah formatting and parsing', () {
     test('formats and parses Indonesian thousands separators exactly', () {
       expect(formatRupiah(1000000), '1.000.000');
+      expect(formatRupiah(-100000), '-100.000');
+      expect(formatRupiah(-100), '-100');
+      expect(formatRupiah(-1), '-1');
       expect(parseRupiah('1.000.000'), 1000000);
       expect(parseRupiah('9007199254740993'), 9007199254740993);
     });
@@ -49,5 +52,56 @@ void main() {
       );
       expect(formatter.formatEditUpdate(previous, overflowInput), previous);
     });
+
+    test(
+      'RupiahInputFormatter lands before separator when backspacing after dot',
+      () {
+        final formatter = RupiahInputFormatter();
+        const afterDot = TextEditingValue(
+          text: '1.000',
+          selection: TextSelection.collapsed(offset: 2),
+        );
+        const backspacedDot = TextEditingValue(
+          text: '1000',
+          selection: TextSelection.collapsed(offset: 1),
+        );
+
+        final steppedBeforeDot = formatter.formatEditUpdate(
+          afterDot,
+          backspacedDot,
+        );
+        expect(steppedBeforeDot.text, '1.000');
+        expect(
+          steppedBeforeDot.selection,
+          const TextSelection.collapsed(offset: 1),
+        );
+
+        const backspacedDigit = TextEditingValue(
+          text: '.000',
+          selection: TextSelection.collapsed(offset: 0),
+        );
+        final afterDeletingDigit = formatter.formatEditUpdate(
+          steppedBeforeDot,
+          backspacedDigit,
+        );
+        expect(afterDeletingDigit.text, '0');
+        expect(
+          afterDeletingDigit.selection,
+          const TextSelection.collapsed(offset: 0),
+        );
+
+        const typingBefore = TextEditingValue(
+          text: '000',
+          selection: TextSelection.collapsed(offset: 0),
+        );
+        const typedOne = TextEditingValue(
+          text: '1000',
+          selection: TextSelection.collapsed(offset: 1),
+        );
+        final inserted = formatter.formatEditUpdate(typingBefore, typedOne);
+        expect(inserted.text, '1.000');
+        expect(inserted.selection, const TextSelection.collapsed(offset: 2));
+      },
+    );
   });
 }

@@ -68,6 +68,7 @@ class RemoteCalendarEvent {
     required this.start,
     required this.end,
     this.isAllDay = false,
+    this.updatedAt,
   });
 
   final String eventId;
@@ -77,6 +78,37 @@ class RemoteCalendarEvent {
   final DateTime start;
   final DateTime end;
   final bool isAllDay;
+  final DateTime? updatedAt;
+}
+
+class SyncReconciliationPlan {
+  const SyncReconciliationPlan({
+    required this.tasksToUpdateLocally,
+    required this.tasksToUnlinkLocally,
+    required this.inSyncTaskIds,
+    required this.localNewerTaskIds,
+  });
+
+  final List<GridTask> tasksToUpdateLocally;
+  final List<GridTask> tasksToUnlinkLocally;
+  final Set<int> inSyncTaskIds;
+  final Set<int> localNewerTaskIds;
+}
+
+class SyncPullSummary {
+  const SyncPullSummary({
+    required this.remoteEvents,
+    required this.updatedLocallyCount,
+    required this.unlinkedCount,
+    required this.inSyncTaskIds,
+    required this.matchingRemoteEventsById,
+  });
+
+  final List<RemoteCalendarEvent> remoteEvents;
+  final int updatedLocallyCount;
+  final int unlinkedCount;
+  final Set<int> inSyncTaskIds;
+  final Map<String, RemoteCalendarEvent> matchingRemoteEventsById;
 }
 
 class PublishResult {
@@ -85,12 +117,14 @@ class PublishResult {
     required this.updated,
     required this.skipped,
     required this.errors,
+    this.succeededTaskIds = const {},
   });
 
   final int created;
   final int updated;
   final int skipped;
   final List<String> errors;
+  final Set<int> succeededTaskIds;
 }
 
 class CalendarSyncException implements Exception {
@@ -102,7 +136,12 @@ class CalendarSyncException implements Exception {
   String toString() => message;
 }
 
-List<CalendarDraftEvent> buildCalendarDrafts(DateTime date, DayPlan plan) {
+List<CalendarDraftEvent> buildCalendarDrafts(
+  DateTime date,
+  DayPlan plan, {
+  Set<int> inSyncTaskIds = const {},
+  Map<String, RemoteCalendarEvent> matchingRemoteEventsById = const {},
+}) {
   final dayStart = DateTime(date.year, date.month, date.day);
   final drafts = <CalendarDraftEvent>[];
 
@@ -113,12 +152,28 @@ List<CalendarDraftEvent> buildCalendarDrafts(DateTime date, DayPlan plan) {
       continue;
     }
     final task = block.task!;
+    if (task.id != null && inSyncTaskIds.contains(task.id)) {
+      continue;
+    }
+    final start = dayStart.add(Duration(minutes: block.startMinutes));
+    final end = dayStart.add(Duration(minutes: block.endMinutes));
+    final linkedRemote = task.googleEventId != null
+        ? matchingRemoteEventsById[task.googleEventId!]
+        : null;
+    if (linkedRemote != null &&
+        linkedRemote.title == block.title &&
+        linkedRemote.start.isAtSameMomentAs(start) &&
+        linkedRemote.end.isAtSameMomentAs(end) &&
+        linkedRemote.calendar == task.calendar &&
+        linkedRemote.calendarId == task.googleCalendarId) {
+      continue;
+    }
     drafts.add(
       CalendarDraftEvent(
         task: task,
         title: block.title,
-        start: dayStart.add(Duration(minutes: block.startMinutes)),
-        end: dayStart.add(Duration(minutes: block.endMinutes)),
+        start: start,
+        end: end,
         calendar: task.calendar,
         isUpdate: task.googleEventId != null,
       ),
@@ -126,6 +181,118 @@ List<CalendarDraftEvent> buildCalendarDrafts(DateTime date, DayPlan plan) {
   }
 
   return drafts;
+}
+
+/// Reconciles locally linked tasks against fetched remote events using
+/// newest-timestamp-wins semantics within `[windowStart, windowEnd)`.
+SyncReconciliationPlan reconcileSyncedTasksWithRemote({
+  required List<GridTask> localTasks,
+  required List<RemoteCalendarEvent> remoteEvents,
+  required DateTime windowStart,
+  required DateTime windowEnd,
+}) {
+  final startDay = DateTime(
+    windowStart.year,
+    windowStart.month,
+    windowStart.day,
+  );
+  final endDayBase = DateTime(windowEnd.year, windowEnd.month, windowEnd.day);
+  final endHasTime =
+      windowEnd.hour != 0 ||
+      windowEnd.minute != 0 ||
+      windowEnd.second != 0 ||
+      windowEnd.millisecond != 0 ||
+      windowEnd.microsecond != 0;
+  final endDayExclusive = endHasTime
+      ? endDayBase.add(const Duration(days: 1))
+      : endDayBase;
+
+  final remoteById = <String, RemoteCalendarEvent>{
+    for (final event in remoteEvents)
+      if (!event.isAllDay) event.eventId: event,
+  };
+
+  final tasksToUpdateLocally = <GridTask>[];
+  final tasksToUnlinkLocally = <GridTask>[];
+  final inSyncTaskIds = <int>{};
+  final localNewerTaskIds = <int>{};
+
+  for (final task in localTasks) {
+    final taskId = task.id;
+    final eventId = task.googleEventId;
+    if (taskId == null || eventId == null) {
+      continue;
+    }
+
+    final event = remoteById[eventId];
+    if (event == null) {
+      if (!task.date.isBefore(startDay) &&
+          task.date.isBefore(endDayExclusive)) {
+        tasksToUnlinkLocally.add(task);
+      }
+      continue;
+    }
+
+    final localStart = event.start.toLocal();
+    final localEnd = event.end.toLocal();
+    final remoteDate = DateTime(
+      localStart.year,
+      localStart.month,
+      localStart.day,
+    );
+    final remoteStartMinutes = localStart.hour * 60 + localStart.minute;
+    final rawDuration = localEnd.difference(localStart).inMinutes;
+    final remoteDuration = rawDuration <= 0
+        ? 60
+        : rawDuration.clamp(1, 24 * 60);
+    final trimmedTitle = event.title.trim();
+    final remoteTitle = trimmedTitle.isEmpty
+        ? '(Untitled event)'
+        : trimmedTitle;
+
+    final contentMatches =
+        task.title == remoteTitle &&
+        task.date == remoteDate &&
+        task.kind == TaskKind.fixedClass &&
+        task.startMinutes == remoteStartMinutes &&
+        task.durationMinutes == remoteDuration &&
+        task.calendar == event.calendar &&
+        task.googleCalendarId == event.calendarId;
+
+    if (contentMatches) {
+      inSyncTaskIds.add(taskId);
+      continue;
+    }
+
+    final localTs = task.updatedAt?.toUtc();
+    final remoteTs = event.updatedAt?.toUtc();
+    final remoteWins =
+        remoteTs != null && (localTs == null || remoteTs.isAfter(localTs));
+
+    if (remoteWins) {
+      tasksToUpdateLocally.add(
+        task.copyWith(
+          title: remoteTitle,
+          kind: TaskKind.fixedClass,
+          date: remoteDate,
+          startMinutes: remoteStartMinutes,
+          durationMinutes: remoteDuration,
+          calendar: event.calendar,
+          googleCalendarId: event.calendarId,
+          updatedAt: remoteTs,
+        ),
+      );
+    } else {
+      localNewerTaskIds.add(taskId);
+    }
+  }
+
+  return SyncReconciliationPlan(
+    tasksToUpdateLocally: tasksToUpdateLocally,
+    tasksToUnlinkLocally: tasksToUnlinkLocally,
+    inSyncTaskIds: inSyncTaskIds,
+    localNewerTaskIds: localNewerTaskIds,
+  );
 }
 
 List<ScheduleBlock> externalBlocksForDate(
@@ -236,7 +403,10 @@ abstract class CalendarSyncService {
     required DateTime end,
   });
 
-  Future<({String eventId, String calendarId, bool updated})> upsertEvent({
+  Future<
+    ({String eventId, String calendarId, bool updated, DateTime updatedAt})
+  >
+  upsertEvent({
     required CalendarDraftEvent draft,
     required String targetCalendarId,
   });
@@ -307,6 +477,15 @@ class GoogleCalendarSyncService implements CalendarSyncService {
   @override
   Future<void> signOut() async {
     await _googleSignIn.signOut();
+  }
+
+  DateTime? _parseUpdatedAt(dynamic raw) {
+    if (raw is! String || raw.isEmpty) return null;
+    return DateTime.tryParse(raw)?.toUtc();
+  }
+
+  DateTime _parseUpdatedAtOrNow(Map<String, dynamic> data) {
+    return _parseUpdatedAt(data['updated']) ?? DateTime.now().toUtc();
   }
 
   Future<Map<String, String>> _authHeaders() async {
@@ -411,6 +590,7 @@ class GoogleCalendarSyncService implements CalendarSyncService {
           final endDateTime = endMap['dateTime'] as String?;
           final startDate = startMap['date'] as String?;
           final endDate = endMap['date'] as String?;
+          final updatedAt = _parseUpdatedAt(item['updated']);
 
           if (startDateTime != null && endDateTime != null) {
             events.add(
@@ -422,6 +602,7 @@ class GoogleCalendarSyncService implements CalendarSyncService {
                 start: DateTime.parse(startDateTime).toLocal(),
                 end: DateTime.parse(endDateTime).toLocal(),
                 isAllDay: false,
+                updatedAt: updatedAt,
               ),
             );
           } else if (startDate != null && endDate != null) {
@@ -434,6 +615,7 @@ class GoogleCalendarSyncService implements CalendarSyncService {
                 start: DateTime.parse(startDate),
                 end: DateTime.parse(endDate),
                 isAllDay: true,
+                updatedAt: updatedAt,
               ),
             );
           }
@@ -447,7 +629,10 @@ class GoogleCalendarSyncService implements CalendarSyncService {
   }
 
   @override
-  Future<({String eventId, String calendarId, bool updated})> upsertEvent({
+  Future<
+    ({String eventId, String calendarId, bool updated, DateTime updatedAt})
+  >
+  upsertEvent({
     required CalendarDraftEvent draft,
     required String targetCalendarId,
   }) async {
@@ -472,23 +657,13 @@ class GoogleCalendarSyncService implements CalendarSyncService {
           eventId: (data['id'] as String?) ?? existingEventId,
           calendarId: targetCalendarId,
           updated: true,
+          updatedAt: _parseUpdatedAtOrNow(data),
         );
       }
-      if (patchResponse.statusCode != 404) {
+      if (patchResponse.statusCode != 404 && patchResponse.statusCode != 410) {
         throw CalendarSyncException(
           'Failed to update "${draft.title}" (HTTP ${patchResponse.statusCode}).',
         );
-      }
-    } else if (existingEventId != null &&
-        existingCalendarId != null &&
-        existingCalendarId != targetCalendarId) {
-      final oldDeleteUri = Uri.parse(
-        '$_baseApi/calendars/${Uri.encodeComponent(existingCalendarId)}/events/${Uri.encodeComponent(existingEventId)}',
-      );
-      try {
-        await _client.delete(oldDeleteUri, headers: headers);
-      } catch (_) {
-        // Best-effort cleanup when a task moved between calendars.
       }
     }
 
@@ -510,7 +685,24 @@ class GoogleCalendarSyncService implements CalendarSyncService {
         'Google Calendar did not return an event id for "${draft.title}".',
       );
     }
-    return (eventId: createdId, calendarId: targetCalendarId, updated: false);
+    if (existingEventId != null &&
+        existingCalendarId != null &&
+        existingCalendarId != targetCalendarId) {
+      final oldDeleteUri = Uri.parse(
+        '$_baseApi/calendars/${Uri.encodeComponent(existingCalendarId)}/events/${Uri.encodeComponent(existingEventId)}',
+      );
+      try {
+        await _client.delete(oldDeleteUri, headers: headers);
+      } catch (_) {
+        // Best-effort cleanup when a task moved between calendars.
+      }
+    }
+    return (
+      eventId: createdId,
+      calendarId: targetCalendarId,
+      updated: false,
+      updatedAt: _parseUpdatedAtOrNow(data),
+    );
   }
 
   @override
@@ -582,6 +774,7 @@ class GoogleCalendarSyncService implements CalendarSyncService {
         title: trimmedTitle,
         start: start,
         end: end,
+        updatedAt: _parseUpdatedAtOrNow(data),
       );
     }
 
@@ -620,6 +813,7 @@ class GoogleCalendarSyncService implements CalendarSyncService {
       title: trimmedTitle,
       start: start,
       end: end,
+      updatedAt: _parseUpdatedAtOrNow(data),
     );
   }
 }
@@ -644,6 +838,7 @@ Future<PublishResult> publishCalendarDrafts({
   var created = 0;
   var updated = 0;
   final errors = <String>[];
+  final succeededTaskIds = <int>{};
 
   for (final draft in selected) {
     final target = calendars[draft.calendar];
@@ -661,9 +856,11 @@ Future<PublishResult> publishCalendarDrafts({
       if (draft.task.id != null) {
         await store.setCalendarSyncLink(
           draft.task.id!,
-          eventId: result.eventId,
-          calendarId: result.calendarId,
+          googleEventId: result.eventId,
+          googleCalendarId: result.calendarId,
+          updatedAt: result.updatedAt,
         );
+        succeededTaskIds.add(draft.task.id!);
       }
       if (result.updated) {
         updated++;
@@ -680,5 +877,57 @@ Future<PublishResult> publishCalendarDrafts({
     updated: updated,
     skipped: skipped,
     errors: errors,
+    succeededTaskIds: succeededTaskIds,
+  );
+}
+
+Future<SyncPullSummary> pullAndReconcileCalendar({
+  required CalendarSyncService service,
+  required TaskStore store,
+  required DateTime windowStart,
+  required DateTime windowEnd,
+}) async {
+  final remoteEvents = await service.fetchEventsForRange(
+    start: windowStart,
+    end: windowEnd,
+  );
+  final localTasks = await store.loadAll();
+  final plan = reconcileSyncedTasksWithRemote(
+    localTasks: localTasks,
+    remoteEvents: remoteEvents,
+    windowStart: windowStart,
+    windowEnd: windowEnd,
+  );
+
+  for (final updatedTask in plan.tasksToUpdateLocally) {
+    await store.update(updatedTask, updatedAt: updatedTask.updatedAt);
+  }
+  for (final unlinkedTask in plan.tasksToUnlinkLocally) {
+    final taskId = unlinkedTask.id;
+    if (taskId != null) {
+      await store.setCalendarSyncLink(
+        taskId,
+        googleEventId: null,
+        googleCalendarId: null,
+      );
+    }
+  }
+
+  final inSyncTaskIds = <int>{
+    ...plan.inSyncTaskIds,
+    for (final task in plan.tasksToUpdateLocally)
+      if (task.id != null) task.id!,
+  };
+  final matchingRemoteEventsById = <String, RemoteCalendarEvent>{
+    for (final event in remoteEvents)
+      if (!event.isAllDay) event.eventId: event,
+  };
+
+  return SyncPullSummary(
+    remoteEvents: remoteEvents,
+    updatedLocallyCount: plan.tasksToUpdateLocally.length,
+    unlinkedCount: plan.tasksToUnlinkLocally.length,
+    inSyncTaskIds: inSyncTaskIds,
+    matchingRemoteEventsById: matchingRemoteEventsById,
   );
 }

@@ -114,37 +114,78 @@ class _VaultPageState extends State<VaultPage> {
   }
 
   Future<void> _openCycleSettings() async {
-    final currentBudgets = _budgetCategories
-        .map(
-          (entry) => BudgetCategory(
-            id: entry.id,
-            category: entry.categoryController.text.trim(),
-            amount: entry.kind == BudgetCategoryKind.normal ? 0 : entry.amount,
-            kind: entry.kind,
-          ),
-        )
-        .toList();
-    final saved = await Navigator.of(context).push<CycleData>(
-      MaterialPageRoute(
-        builder: (_) => CycleSettingsPage(
-          store: _store,
-          initialFunds: _cycleFunds,
-          initialDefaultFunds: _defaultFunds,
-          initialCycle2PayoutDay: _cycle2PayoutDay,
-          initialH1RuleEnabled: _h1RuleEnabled,
-          initialCommitments: _commitments,
-          budgetCategories: currentBudgets,
-          totalSpent: sumRupiah(_expenses.map((entry) => entry.amount)) ?? 0,
+    try {
+      final cycle = await _store.load();
+      if (!mounted) return;
+      final totalSpent = sumRupiah(cycle.expenses.map((e) => e.amount)) ?? 0;
+      final activeCycleNumber = computeCycleStatus(
+        (widget.clock ?? DateTime.now)(),
+        rules: CycleRules(
+          cycle2PayoutDay: cycle.cycle2PayoutDay,
+          h1RuleEnabled: cycle.h1RuleEnabled,
         ),
+      ).cycleNumber;
+      final saved = await Navigator.of(context).push<CycleData>(
+        MaterialPageRoute(
+          builder: (_) => CycleSettingsPage(
+            store: _store,
+            initialFunds: cycle.funds,
+            initialDefaultFunds: cycle.defaultFunds,
+            initialCycle2PayoutDay: cycle.cycle2PayoutDay,
+            initialH1RuleEnabled: cycle.h1RuleEnabled,
+            initialCommitments: cycle.commitments,
+            budgetCategories: cycle.budgetCategories,
+            totalSpent: totalSpent,
+            activeCycleNumber: activeCycleNumber,
+          ),
+        ),
+      );
+      if (!mounted || saved == null) return;
+      setState(() {
+        _applyCycleData(saved);
+        _cycleSavedFeedback = true;
+        _budgetsSavedFeedback = false;
+        _saveError = null;
+      });
+    } catch (error) {
+      debugPrint('Failed to load cycle settings: $error');
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Could not load cycle settings. Please retry.'),
+        ),
+      );
+    }
+  }
+
+  Future<void> _openNewCycleSheet() async {
+    final saved = await showModalBottomSheet<CycleData>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => _NewCycleSheet(
+        store: _store,
+        initialBaseFunds: _defaultFunds ?? _cycleFunds ?? 0,
+        currentLeftover: _moneyLeftThisCycle ?? 0,
+        reservedTotal: _reservedTotal ?? 0,
+        expenseCount: _expenses.length,
+        activeCycleNumber: _activeCycleNumber,
       ),
     );
     if (!mounted || saved == null) return;
     setState(() {
       _applyCycleData(saved);
-      _cycleSavedFeedback = true;
+      _cycleSavedFeedback = false;
       _budgetsSavedFeedback = false;
       _saveError = null;
+      _expenseError = null;
     });
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          'Started new cycle with ${formatRupiah(saved.funds ?? 0)}.',
+        ),
+      ),
+    );
   }
 
   void _onBudgetChanged() {
@@ -186,11 +227,32 @@ class _VaultPageState extends State<VaultPage> {
         0;
   }
 
-  int? get _reservedTotal =>
-      sumRupiah(_commitments.map((entry) => entry.amount));
+  CycleStatus _currentCycleStatus() => computeCycleStatus(
+    (widget.clock ?? DateTime.now)(),
+    rules: CycleRules(
+      cycle2PayoutDay: _cycle2PayoutDay,
+      h1RuleEnabled: _h1RuleEnabled,
+    ),
+  );
 
-  int? get _availableToPlan =>
-      availableRupiah(_cycleFunds, _commitments.map((entry) => entry.amount));
+  int get _activeCycleNumber => _currentCycleStatus().cycleNumber;
+
+  Iterable<Commitment> get _activeCommitments =>
+      _commitments.where((entry) => entry.appliesToCycle(_activeCycleNumber));
+
+  int? get _reservedTotal =>
+      sumRupiah(_activeCommitments.map((entry) => entry.amount));
+
+  int? get _jagoPocketTotal => sumRupiah(
+    _activeCommitments
+        .where((entry) => entry.kind == CommitmentKind.jagoPocket)
+        .map((entry) => entry.amount),
+  );
+
+  int? get _availableToPlan => availableRupiah(
+    _cycleFunds,
+    _activeCommitments.map((entry) => entry.amount),
+  );
 
   int? get _moneyLeftThisCycle {
     final available = _availableToPlan;
@@ -263,6 +325,7 @@ class _VaultPageState extends State<VaultPage> {
               )
               .toList(),
         ),
+        activeCycleNumber: _activeCycleNumber,
       );
       if (!mounted) return;
       setState(() {
@@ -328,6 +391,7 @@ class _VaultPageState extends State<VaultPage> {
         categoryId: category.id!,
         amount: amount,
         spentOn: DateTime.now(),
+        activeCycleNumber: _activeCycleNumber,
       );
       if (!mounted) return;
       setState(() {
@@ -392,17 +456,14 @@ class _VaultPageState extends State<VaultPage> {
     final availableToPlan = _availableToPlan;
     final budgetTotal = _budgetTotal;
     final moneyLeftThisCycle = _moneyLeftThisCycle;
-    final cycleStatus = computeCycleStatus(
-      (widget.clock ?? DateTime.now)(),
-      rules: CycleRules(
-        cycle2PayoutDay: _cycle2PayoutDay,
-        h1RuleEnabled: _h1RuleEnabled,
-      ),
-    );
+    final cycleStatus = _currentCycleStatus();
     final dailyAllowance = dailyAllowanceRupiah(
       moneyLeftThisCycle,
       cycleStatus,
     );
+    final jagoPocketTotal = cycleStatus.cycleNumber == 1
+        ? (_jagoPocketTotal ?? 0)
+        : 0;
     final budgetsExceedAvailable =
         availableToPlan != null &&
         budgetTotal != null &&
@@ -438,6 +499,19 @@ class _VaultPageState extends State<VaultPage> {
             ),
             const SizedBox(width: 8),
             Text('Vault', style: Theme.of(context).textTheme.titleLarge),
+            if (_cycleFunds != null) ...[
+              const Spacer(),
+              TextButton.icon(
+                key: const Key('vault-new-cycle-button'),
+                onPressed: _openNewCycleSheet,
+                style: TextButton.styleFrom(
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  visualDensity: VisualDensity.compact,
+                ),
+                icon: const Icon(Icons.autorenew, size: 18),
+                label: const Text('New cycle'),
+              ),
+            ],
           ],
         ),
         const SizedBox(height: 12),
@@ -491,6 +565,9 @@ class _VaultPageState extends State<VaultPage> {
                     ? '-'
                     : formatRupiah(reservedTotal),
                 amountKey: const Key('commitments-total'),
+                subtitle: jagoPocketTotal > 0
+                    ? 'Includes ${formatRupiah(jagoPocketTotal)} Jago'
+                    : null,
               ),
             ),
             Expanded(
@@ -968,11 +1045,13 @@ class _SummaryCard extends StatelessWidget {
     required this.title,
     required this.amount,
     this.amountKey,
+    this.subtitle,
   });
 
   final String title;
   final String amount;
   final Key? amountKey;
+  final String? subtitle;
 
   @override
   Widget build(BuildContext context) {
@@ -985,6 +1064,10 @@ class _SummaryCard extends StatelessWidget {
             Text(title),
             const SizedBox(height: 8),
             Text(amount, key: amountKey),
+            if (subtitle != null) ...[
+              const SizedBox(height: 4),
+              Text(subtitle!, style: Theme.of(context).textTheme.bodySmall),
+            ],
           ],
         ),
       ),
@@ -1010,5 +1093,166 @@ class _BudgetInput {
   void dispose() {
     categoryController.dispose();
     amountController.dispose();
+  }
+}
+
+class _NewCycleSheet extends StatefulWidget {
+  const _NewCycleSheet({
+    required this.store,
+    required this.initialBaseFunds,
+    required this.currentLeftover,
+    required this.reservedTotal,
+    required this.expenseCount,
+    required this.activeCycleNumber,
+  });
+
+  final CycleStore store;
+  final int initialBaseFunds;
+  final int currentLeftover;
+  final int reservedTotal;
+  final int expenseCount;
+  final int activeCycleNumber;
+
+  @override
+  State<_NewCycleSheet> createState() => _NewCycleSheetState();
+}
+
+class _NewCycleSheetState extends State<_NewCycleSheet> {
+  late final TextEditingController _fundsController;
+  bool _carryOverLeftover = false;
+  bool _isSaving = false;
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    _fundsController = TextEditingController(
+      text: formatRupiah(widget.initialBaseFunds),
+    );
+  }
+
+  @override
+  void dispose() {
+    _fundsController.dispose();
+    super.dispose();
+  }
+
+  void _toggleCarryOver(bool? checked) {
+    final next = checked ?? false;
+    final current = parseRupiah(_fundsController.text) ?? 0;
+    final adjusted = next
+        ? current + widget.currentLeftover
+        : (current - widget.currentLeftover).clamp(0, 0x7fffffffffffffff);
+    setState(() {
+      _carryOverLeftover = next;
+      _errorText = null;
+      _fundsController.text = formatRupiah(adjusted);
+    });
+  }
+
+  Future<void> _confirm() async {
+    final parsed = parseRupiah(_fundsController.text);
+    if (parsed == null || parsed < widget.reservedTotal) {
+      setState(() {
+        _errorText =
+            'Cycle funds must cover commitments (${formatRupiah(widget.reservedTotal)}).';
+      });
+      return;
+    }
+
+    setState(() {
+      _isSaving = true;
+      _errorText = null;
+    });
+    try {
+      final saved = await widget.store.startNewCycle(
+        newFunds: parsed,
+        activeCycleNumber: widget.activeCycleNumber,
+      );
+      if (!mounted) return;
+      Navigator.of(context).pop(saved);
+    } catch (error) {
+      debugPrint('Failed to start new cycle: $error');
+      if (!mounted) return;
+      setState(() {
+        _isSaving = false;
+        _errorText = 'Could not start new cycle. Please retry.';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(
+          20,
+          20,
+          20,
+          MediaQuery.viewInsetsOf(context).bottom + 20,
+        ),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Start new cycle',
+                style: Theme.of(context).textTheme.titleLarge,
+              ),
+              const SizedBox(height: 8),
+              Text(
+                'Clears ${widget.expenseCount} recorded ${widget.expenseCount == 1 ? 'expense' : 'expenses'} and keeps your commitments & categories.',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              const SizedBox(height: 16),
+              TextField(
+                key: const Key('new-cycle-funds'),
+                controller: _fundsController,
+                onChanged: (_) => setState(() => _errorText = null),
+                keyboardType: const TextInputType.numberWithOptions(
+                  decimal: false,
+                  signed: false,
+                ),
+                inputFormatters: [RupiahInputFormatter()],
+                decoration: const InputDecoration(
+                  labelText: 'Starting cycle funds',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              if (widget.currentLeftover > 0) ...[
+                const SizedBox(height: 8),
+                CheckboxListTile(
+                  key: const Key('new-cycle-carry-over'),
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(
+                    'Add leftover (+${formatRupiah(widget.currentLeftover)})',
+                  ),
+                  value: _carryOverLeftover,
+                  onChanged: _isSaving ? null : _toggleCarryOver,
+                ),
+              ],
+              if (_errorText != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  _errorText!,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+              ],
+              const SizedBox(height: 16),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton(
+                  key: const Key('confirm-new-cycle'),
+                  onPressed: _isSaving ? null : _confirm,
+                  child: Text(_isSaving ? 'Starting...' : 'Start new cycle'),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 }

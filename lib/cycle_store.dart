@@ -1,11 +1,39 @@
 import 'package:path/path.dart';
 import 'package:sqflite/sqflite.dart';
 
+enum CommitmentKind { fixedCommitment, jagoPocket }
+
+enum CommitmentCycle { everyCycle, cycle1, cycle2 }
+
 class Commitment {
-  const Commitment({required this.category, required this.amount});
+  const Commitment({
+    required this.category,
+    required this.amount,
+    this.kind = CommitmentKind.fixedCommitment,
+    this.cycle = CommitmentCycle.everyCycle,
+  });
 
   final String category;
   final int amount;
+  final CommitmentKind kind;
+  final CommitmentCycle cycle;
+
+  bool appliesToCycle(int cycleNumber) {
+    return switch (cycle) {
+      CommitmentCycle.everyCycle => true,
+      CommitmentCycle.cycle1 => cycleNumber == 1,
+      CommitmentCycle.cycle2 => cycleNumber == 2,
+    };
+  }
+}
+
+int reservedTotalForCycle(
+  Iterable<Commitment> commitments, {
+  required int cycleNumber,
+}) {
+  return commitments
+      .where((entry) => entry.appliesToCycle(cycleNumber))
+      .fold<int>(0, (sum, entry) => sum + entry.amount);
 }
 
 enum BudgetCategoryKind { adjustable, normal }
@@ -70,7 +98,7 @@ class CycleStore {
         databasePath ?? join(await getDatabasesPath(), 'grid_vault.db');
     _database = await openDatabase(
       path,
-      version: 4,
+      version: 5,
       onConfigure: (db) => db.execute('PRAGMA foreign_keys = ON'),
       onCreate: _createSchema,
       onUpgrade: _upgradeSchema,
@@ -90,7 +118,10 @@ class CycleStore {
     await db.execute(
       'CREATE TABLE commitments ('
       'id INTEGER PRIMARY KEY AUTOINCREMENT, '
-      'category TEXT NOT NULL, amount INTEGER NOT NULL, position INTEGER NOT NULL)',
+      'category TEXT NOT NULL, amount INTEGER NOT NULL, '
+      "kind TEXT NOT NULL DEFAULT 'fixedCommitment', "
+      "cycle_scope TEXT NOT NULL DEFAULT 'everyCycle', "
+      'position INTEGER NOT NULL)',
     );
     await _createBudgetSchema(db);
   }
@@ -161,6 +192,27 @@ class CycleStore {
         );
       }
     }
+    if (oldVersion < 5) {
+      final commitmentColumns = await db.rawQuery(
+        'PRAGMA table_info(commitments)',
+      );
+      final hasKind = commitmentColumns.any((col) => col['name'] == 'kind');
+      if (!hasKind) {
+        await db.execute(
+          'ALTER TABLE commitments '
+          "ADD COLUMN kind TEXT NOT NULL DEFAULT 'fixedCommitment'",
+        );
+      }
+      final hasCycleScope = commitmentColumns.any(
+        (col) => col['name'] == 'cycle_scope',
+      );
+      if (!hasCycleScope) {
+        await db.execute(
+          'ALTER TABLE commitments '
+          "ADD COLUMN cycle_scope TEXT NOT NULL DEFAULT 'everyCycle'",
+        );
+      }
+    }
   }
 
   Future<CycleData> load() async {
@@ -191,6 +243,8 @@ class CycleStore {
             (row) => Commitment(
               category: row['category'] as String,
               amount: row['amount'] as int,
+              kind: _parseCommitmentKind(row['kind']),
+              cycle: _parseCommitmentCycle(row['cycle_scope']),
             ),
           )
           .toList(),
@@ -217,7 +271,7 @@ class CycleStore {
     );
   }
 
-  Future<CycleData> save(CycleData cycle) async {
+  Future<CycleData> save(CycleData cycle, {int activeCycleNumber = 1}) async {
     final funds = cycle.funds;
     if (funds == null || funds < 0) {
       throw ArgumentError.value(funds, 'funds', 'Must be non-negative.');
@@ -236,7 +290,11 @@ class CycleStore {
         'Must be between 2 and 27.',
       );
     }
-    final reserved = _sum(cycle.commitments.map((entry) => entry.amount));
+    final reserved = _sum(
+      cycle.commitments
+          .where((entry) => entry.appliesToCycle(activeCycleNumber))
+          .map((entry) => entry.amount),
+    );
     if (reserved > funds) {
       throw ArgumentError('Commitments cannot exceed cycle funds.');
     }
@@ -330,6 +388,8 @@ class CycleStore {
         await transaction.insert('commitments', {
           'category': commitment.category.trim(),
           'amount': commitment.amount,
+          'kind': commitment.kind.name,
+          'cycle_scope': commitment.cycle.name,
           'position': index,
         });
       }
@@ -359,10 +419,38 @@ class CycleStore {
     return load();
   }
 
+  Future<CycleData> saveCycleRules({
+    required int cycle2PayoutDay,
+    required bool h1RuleEnabled,
+  }) async {
+    if (cycle2PayoutDay < 2 || cycle2PayoutDay > 27) {
+      throw ArgumentError.value(
+        cycle2PayoutDay,
+        'cycle2PayoutDay',
+        'Must be between 2 and 27.',
+      );
+    }
+    final db = await _db;
+    final updated = await db.update(
+      'cycle',
+      {
+        'cycle2_payout_day': cycle2PayoutDay,
+        'h1_rule_enabled': h1RuleEnabled ? 1 : 0,
+      },
+      where: 'id = ?',
+      whereArgs: [1],
+    );
+    if (updated == 0) {
+      throw StateError('Cycle has not been set up.');
+    }
+    return load();
+  }
+
   Future<DailyExpense> recordExpense({
     required int categoryId,
     required int amount,
     required DateTime spentOn,
+    int activeCycleNumber = 1,
   }) async {
     if (amount <= 0) {
       throw ArgumentError.value(amount, 'amount', 'Must be greater than zero.');
@@ -382,9 +470,16 @@ class CycleStore {
       final funds = cycleRows.first['funds'] as int;
       final commitmentRows = await transaction.query(
         'commitments',
-        columns: ['amount'],
+        columns: ['amount', 'cycle_scope'],
       );
-      final reserved = _sum(commitmentRows.map((row) => row['amount'] as int));
+      final reserved = _sum(
+        commitmentRows
+            .where(
+              (row) =>
+                  _appliesCycleScope(row['cycle_scope'], activeCycleNumber),
+            )
+            .map((row) => row['amount'] as int),
+      );
       final totalSpent = await _totalSpent(transaction);
       if (amount > (funds - reserved) - totalSpent) {
         throw ArgumentError(
@@ -435,10 +530,102 @@ class CycleStore {
     }
   }
 
+  Future<CycleData> startNewCycle({
+    required int newFunds,
+    int activeCycleNumber = 1,
+  }) async {
+    if (newFunds < 0) {
+      throw ArgumentError.value(newFunds, 'newFunds', 'Must be non-negative.');
+    }
+    final db = await _db;
+    await db.transaction((transaction) async {
+      final cycleRows = await transaction.query(
+        'cycle',
+        columns: ['id'],
+        where: 'id = ?',
+        whereArgs: [1],
+      );
+      if (cycleRows.isEmpty) {
+        throw StateError('Cycle has not been set up.');
+      }
+      final commitmentRows = await transaction.query(
+        'commitments',
+        columns: ['amount', 'cycle_scope'],
+      );
+      final reserved = _sum(
+        commitmentRows
+            .where(
+              (row) =>
+                  _appliesCycleScope(row['cycle_scope'], activeCycleNumber),
+            )
+            .map((row) => row['amount'] as int),
+      );
+      if (reserved > newFunds) {
+        throw ArgumentError(
+          'New cycle funds must cover existing fixed commitments.',
+        );
+      }
+
+      await transaction.update(
+        'cycle',
+        {'funds': newFunds},
+        where: 'id = ?',
+        whereArgs: [1],
+      );
+      await transaction.delete('daily_expenses');
+
+      final categoryRows = await transaction.query(
+        'budget_categories',
+        columns: ['amount', 'kind'],
+      );
+      final adjustableTotal = _sum(
+        categoryRows
+            .where(
+              (row) =>
+                  _parseCategoryKind(row['kind']) ==
+                  BudgetCategoryKind.adjustable,
+            )
+            .map((row) => row['amount'] as int),
+      );
+      if (adjustableTotal > newFunds - reserved) {
+        await transaction.update(
+          'budget_categories',
+          {'amount': 0},
+          where: 'kind = ?',
+          whereArgs: [BudgetCategoryKind.adjustable.name],
+        );
+      }
+    });
+    return load();
+  }
+
   BudgetCategoryKind _parseCategoryKind(Object? raw) {
     return switch (raw) {
       'normal' => BudgetCategoryKind.normal,
       _ => BudgetCategoryKind.adjustable,
+    };
+  }
+
+  CommitmentKind _parseCommitmentKind(Object? raw) {
+    return switch (raw) {
+      'jagoPocket' => CommitmentKind.jagoPocket,
+      _ => CommitmentKind.fixedCommitment,
+    };
+  }
+
+  CommitmentCycle _parseCommitmentCycle(Object? raw) {
+    return switch (raw) {
+      'cycle1' => CommitmentCycle.cycle1,
+      'cycle2' => CommitmentCycle.cycle2,
+      _ => CommitmentCycle.everyCycle,
+    };
+  }
+
+  bool _appliesCycleScope(Object? rawScope, int cycleNumber) {
+    return switch (_parseCommitmentCycle(rawScope)) {
+      CommitmentCycle.everyCycle => true,
+      CommitmentCycle.cycle1 => cycleNumber == 1,
+      CommitmentCycle.cycle2 => cycleNumber == 2,
     };
   }
 

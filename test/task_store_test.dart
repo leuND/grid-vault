@@ -407,8 +407,8 @@ void main() {
 
     await store.setCalendarSyncLink(
       legacyId,
-      eventId: 'evt-42',
-      calendarId: 'cal-research',
+      googleEventId: 'evt-42',
+      googleCalendarId: 'cal-research',
     );
     await store.close();
 
@@ -416,5 +416,113 @@ void main() {
     final linked = (await reopened.loadAll()).single;
     expect(linked.googleEventId, 'evt-42');
     expect(linked.googleCalendarId, 'cal-research');
+  });
+
+  test('tracks UTC updatedAt on add/update/link, preserves it on setDone, supports unlinking, and migrates v4 to v5', () async {
+    final v4Db = await openDatabase(
+      dbPath,
+      version: 4,
+      onCreate: (db, version) async {
+        await db.execute(
+          'CREATE TABLE tasks ('
+          'id INTEGER PRIMARY KEY AUTOINCREMENT, '
+          'title TEXT NOT NULL, '
+          'kind TEXT NOT NULL, '
+          'task_date TEXT NOT NULL, '
+          'start_minutes INTEGER, '
+          'duration_minutes INTEGER NOT NULL, '
+          'is_done INTEGER NOT NULL DEFAULT 0, '
+          "calendar TEXT NOT NULL DEFAULT 'collegeMain', "
+          'google_event_id TEXT, '
+          'google_calendar_id TEXT)',
+        );
+        await db.execute(
+          'CREATE TABLE planner_settings ('
+          'id INTEGER PRIMARY KEY, '
+          'day_start_minutes INTEGER NOT NULL DEFAULT 480, '
+          'break_minutes INTEGER NOT NULL DEFAULT 15, '
+          'allow_past_midnight INTEGER NOT NULL DEFAULT 1)',
+        );
+      },
+    );
+    final legacyV4Id = await v4Db.insert('tasks', {
+      'title': 'Legacy v4 task',
+      'kind': TaskKind.fixedClass.name,
+      'task_date': '2026-12-06',
+      'start_minutes': 540,
+      'duration_minutes': 60,
+      'is_done': 0,
+      'calendar': TaskCalendar.mainSchedule.name,
+      'google_event_id': 'evt-legacy',
+      'google_calendar_id': 'cal-main',
+    });
+    await v4Db.close();
+
+    final store = openStore();
+    final migrated = (await store.loadAll()).single;
+    expect(migrated.id, legacyV4Id);
+    expect(migrated.updatedAt, isNull);
+
+    final t1 = DateTime.utc(2026, 12, 6, 8, 0, 0);
+    final added = await store.add(
+      GridTask(
+        title: 'CAD Assignment',
+        kind: TaskKind.flexibleTask,
+        date: DateTime(2026, 12, 6),
+        durationMinutes: 120,
+        updatedAt: t1,
+      ),
+    );
+    expect(added.updatedAt, t1);
+    expect(added.updatedAt!.isUtc, isTrue);
+
+    // setDone must NOT change updated_at.
+    await store.setDone(added.id!, true);
+    final afterDone = (await store.loadAll()).firstWhere(
+      (t) => t.id == added.id,
+    );
+    expect(afterDone.isDone, isTrue);
+    expect(afterDone.updatedAt, t1);
+
+    // update writes explicit updatedAt in UTC.
+    final t2 = DateTime.utc(2026, 12, 6, 9, 30, 0);
+    final updated = await store.update(
+      afterDone.copyWith(title: 'CAD Assignment v2'),
+      updatedAt: t2,
+    );
+    expect(updated.updatedAt, t2);
+
+    // setCalendarSyncLink updates updated_at when passed, and can unlink with nulls.
+    final t3 = DateTime.utc(2026, 12, 6, 10, 0, 0);
+    await store.setCalendarSyncLink(
+      added.id!,
+      googleEventId: 'evt-cad',
+      googleCalendarId: 'cal-college-main',
+      updatedAt: t3,
+    );
+    final afterLink = (await store.loadAll()).firstWhere(
+      (t) => t.id == added.id,
+    );
+    expect(afterLink.googleEventId, 'evt-cad');
+    expect(afterLink.googleCalendarId, 'cal-college-main');
+    expect(afterLink.updatedAt, t3);
+
+    await store.setCalendarSyncLink(
+      added.id!,
+      googleEventId: null,
+      googleCalendarId: null,
+    );
+    await store.close();
+
+    final reopened = openStore();
+    final afterUnlink = (await reopened.loadAll()).firstWhere(
+      (t) => t.id == added.id,
+    );
+    expect(afterUnlink.googleEventId, isNull);
+    expect(afterUnlink.googleCalendarId, isNull);
+    expect(afterUnlink.updatedAt, t3);
+
+    final cleared = afterUnlink.copyWith(clearUpdatedAt: true);
+    expect(cleared.updatedAt, isNull);
   });
 }

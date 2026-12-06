@@ -230,7 +230,7 @@ Even as features grow, every part of **Grid & Vault** follows the same 3-layer s
 ┌──────────────────────────────────────────────────────────┐
 │  1. Pure Logic (No Flutter UI, No SQLite)                │
 │     • money.dart       • cycle_dates.dart                │
-│     • day_planner.dart                                   │
+│     • day_planner.dart • task_parser.dart                │
 └───────────────────────────▲──────────────────────────────┘
                             │ imports & calls
 ┌───────────────────────────┴──────────────────────────────┐
@@ -267,7 +267,7 @@ Even as features grow, every part of **Grid & Vault** follows the same 3-layer s
   - `MyApp` and `MyHomePage`: bottom `NavigationBar` (`Vault` / `Grid`), top `AppBar` with gear icon leading to `SettingsPage`.
 - **[settings_page.dart](file:///c:/Users/Levovo/Projects/grid_vault/lib/settings_page.dart)**
   - `SettingsPage`: hub linking to Cycle & Budgets (`CycleSettingsPage`, `CycleDatesSettingsPage`) and Grid & Planner (`CalendarSyncSettingsPage`, `PlannerSettingsPage`), plus upcoming placeholder row (`Duration presets`).
-  - `CycleSettingsPage`: edit `Default starting cycle funds`, `Money available this cycle`, and `Fixed commitments`.
+  - `CycleSettingsPage`: edit `Default starting cycle funds`, `Money available this cycle`, per-cycle `Fixed commitments` (`Every cycle`, `Cycle 1`, `Cycle 2`), and separate `Jago pockets (Cycle 1)` savings/emergency set-asides.
   - `CycleDatesSettingsPage`: toggle `H-1 payout day rule`, edit `Mid-month payout day (H-1)`, preview today's cycle status.
   - `CalendarSyncSettingsPage`: connect/sign out Google account and verify the 4 allowed Grid calendars.
   - `PlannerSettingsPage`: edit `Day start time`, `Short break duration (minutes)`, and `Allow past-midnight blocks`.
@@ -281,48 +281,48 @@ Even as features grow, every part of **Grid & Vault** follows the same 3-layer s
   - `CycleRules`, `CycleStatus`, `daysInMonth`, `computeCycleStatus`, `dailyAllowanceRupiah`, `formatShortMonthDay`.
   - Implements Cycle 1 (until mid-month payout day) / Cycle 2 (to month-end) and the `H-1` payout-day rule.
 - **[cycle_store.dart](file:///c:/Users/Levovo/Projects/grid_vault/lib/cycle_store.dart)** *(SQLite)*
-  - `CycleStore` (`grid_vault.db`, v4), `BudgetCategoryKind` (`adjustable`, `normal`).
-  - Methods: `load()`, `save()`, `recordExpense()`, `deleteExpense()`, `close()`.
-  - Prevents deleting an unpersisted/unknown category and enforces cycle funds math cleanly.
+  - `CycleStore` (`grid_vault.db`, v5), `BudgetCategoryKind` (`adjustable`, `normal`), `CommitmentKind` (`fixedCommitment`, `jagoPocket`), `CommitmentCycle` (`everyCycle`, `cycle1`, `cycle2`), and `reservedTotalForCycle(...)`.
+  - Methods: `load()`, `save(..., activeCycleNumber)`, `recordExpense(..., activeCycleNumber)`, `deleteExpense()`, `startNewCycle(..., activeCycleNumber)`, `close()`.
+  - Prevents deleting an unpersisted/unknown category, cleans up expenses on cycle rollover inside a transaction, applies cycle-scoped commitments & Cycle 1 Jago pockets per active cycle, and enforces cycle funds math cleanly.
 - **[vault_page.dart](file:///c:/Users/Levovo/Projects/grid_vault/lib/vault_page.dart)** *(UI)*
-  - Hero summary card (`Money left this cycle`, `Rp/day`, cycle status), `Commitments` & `Recent spending` summary cards, segmented mode switch (`Log spending` / `Adjust budgets`), expense history list with undo/delete, and category budget sliders.
+  - Hero summary card (`Money left this cycle`, `Rp/day`, cycle status), `New cycle` rollover sheet (`_NewCycleSheet` with optional leftover carry-over), `Commitments` (showing `Includes ... Jago` in Cycle 1 when active) & `Recent spending` summary cards, segmented mode switch (`Log spending` / `Adjust budgets`), expense history list with undo/delete, and category budget sliders.
   - Only disposes a `CycleStore` it created itself (`_ownsStore`).
 
 ### Grid (Tasks, Deterministic Day Planner & Calendar Sync)
 
 - **[task_store.dart](file:///c:/Users/Levovo/Projects/grid_vault/lib/task_store.dart)** *(SQLite)*
-  - Models: `TaskKind` (`fixedClass`, `flexibleTask`), `TaskCalendar` (`mainSchedule`, `collegeMain`, `collegeSides`, `research`), `GridTask` (with `copyWith`, optional `googleEventId`, `googleCalendarId`).
-  - `TaskStore` (`grid_tasks.db`, v4): `loadAll()`, `add()`, `update()`, `setDone()`, `delete()`, `setCalendarSyncLink()`, `loadPlannerSettings()`, `savePlannerSettings()`, `close()`.
+  - Models: `TaskKind` (`fixedClass`, `flexibleTask`), `TaskCalendar` (`mainSchedule`, `collegeMain`, `collegeSides`, `research`), `GridTask` (with `copyWith`, `googleEventId`, `googleCalendarId`, UTC `updatedAt`).
+  - `TaskStore` (`grid_tasks.db`, v5): `loadAll()`, `add()`, `update()`, `setDone()` (preserves `updated_at`), `delete()`, `setCalendarSyncLink()` (supports linking and unlinking), `loadPlannerSettings()`, `savePlannerSettings()`, `close()`.
   - Uses shared `_prepareTask()` helper to validate and normalize tasks on both `add()` and `update()`.
 - **[day_planner.dart](file:///c:/Users/Levovo/Projects/grid_vault/lib/day_planner.dart)** *(pure Dart)*
   - Models: `ScheduleBlockKind` (`fixedClass`, `focusSession`, `breakBlock`, `externalEvent`), `PlannerSettings`, `ScheduleBlock`, `DayPlan`.
   - `buildDayPlan(..., externalBusyBlocks: ...)`: pure deterministic scheduler. Places fixed classes and external busy blocks at their exact times, slots incomplete flexible tasks around them using `dayStartMinutes` and `shortBreakMinutes` (respecting `allowPastMidnight` overflow), and provides `formatMinutes24h` / `formatTimeRange`.
 - **[calendar_sync.dart](file:///c:/Users/Levovo/Projects/grid_vault/lib/calendar_sync.dart)** *(sync engine + Google Calendar v3 client)*
   - Maps `TaskCalendar` strictly to the 4 `allowedCalendarNames` (`Main Schedule`, `College | Main`, `College | Sides`, `Research`).
-  - Pure helpers: `buildCalendarDrafts(...)` (excludes breaks & external blocks, handles past-midnight rollover, detects `isUpdate`), `externalBlocksForDate(...)`, `filterExternalCalendarEvents(...)` (drops all-day events & deduplicates already-linked local tasks), `formatRfc3339Local(...)`, `buildGoogleEventPayload(...)` (never sets `location`).
-  - `CalendarSyncService` / `GoogleCalendarSyncService`: Google Sign-In (`calendar` scope) + REST `calendarList`, `fetchEventsForRange(...)`, `upsertEvent(...)` (`PATCH` / `POST` / `DELETE`), `deleteEvent(...)`, and `updateExternalEvent(...)`, orchestrated by `publishCalendarDrafts(...)`.
+  - Pure helpers: `buildCalendarDrafts(...)` (excludes breaks & external blocks, skips `inSyncTaskIds` and matching remote events, detects `isUpdate`), `reconcileSyncedTasksWithRemote(...)` (newest-timestamp-wins conflict reconciliation & window-scoped remote-delete unlinking), `externalBlocksForDate(...)`, `filterExternalCalendarEvents(...)` (drops all-day events & deduplicates already-linked local tasks in schedule/Today views), `formatRfc3339Local(...)`, `buildGoogleEventPayload(...)` (never sets `location`).
+  - `CalendarSyncService` / `GoogleCalendarSyncService` + `pullAndReconcileCalendar(...)` + `publishCalendarDrafts(...)`.
 - **[task_parser.dart](file:///c:/Users/Levovo/Projects/grid_vault/lib/task_parser.dart)** *(pure Dart)*
-  - `parseBatchTaskInput(...)`: parses bulleted or semicolon-separated multi-line task lists offline — extracts durations (`2h`, `1.5h`, `1h30m`, `90m`), start times (`15:30`, `jam 09.00`, `3pm`), relative dates (`today`/`hari ini`, `tomorrow`/`besok`, English/Indonesian weekdays), and infers the target `TaskCalendar`.
+  - `parseBatchTaskInput(...)`: parses bulleted or semicolon-separated multi-line task lists offline — strips leading `for`/`selama` before durations (`2h`, `1.5h`, `1h30m`, `90m`), parses explicit times (`15:30`, `jam 09.00`, `3pm`) and fallback time-of-day phrases (`at the morning`/`pagi`, `noon`/`siang`, `in the afternoon`, `sore`, `tonight`/`evening`/`at night`/`malam` `19:00`, `late night` `22:00`), extracts relative dates (`today`/`hari ini`, `tomorrow`/`besok`, English/Indonesian weekdays), and applies 5-tier `TaskCalendar` inference (checking Research/Sides/College Main keywords before `fixedClass` fallback).
 - **[grid_dashboard.dart](file:///c:/Users/Levovo/Projects/grid_vault/lib/grid_dashboard.dart)** *(UI)*
-  - `GridDashboard` & `_GridDashboardState`: loads tasks, settings, and manual/synced Google Calendar events (`Sync` button); builds the `DayPlan` for today and any selected date.
-  - `_TodayPreview` → displays local tasks + pulled Google Calendar events and links to `_FullDaySchedulePage`.
-  - `_FullDaySchedulePage`: renders chronological work blocks, breaks, and editable Google Calendar blocks (`_ExternalEventSheet` to edit/move/delete external events), plus `_CalendarReviewSheet` for explicit review & publish and a confirmation prompt (`Local only` vs `Delete both`) when deleting synced tasks.
-  - `_TaskEntryCard`, `_BatchPlanSheet` (`Paste list`), & `_TaskListTile`: single-task creation, batch paste-and-preview entry, Today's tasks, `Upcoming` tasks; tap any task (`InkWell`) to edit, checkbox to mark done, trash icon to delete.
+  - `GridDashboard` & `_GridDashboardState`: unified `Sync` button (`Key('grid-sync-calendar')`) and schedule `Sync` button (`Key('schedule-sync-calendar')`) run pull-and-reconcile first (newest timestamp wins) and only open `_CalendarReviewSheet` (with `Skip push` / `Publish`) when local unsynced or local-newer changes exist.
+  - `_TodayPreview` → displays local tasks + unlinked Google Calendar events (deduplicated) and links to `_FullDaySchedulePage`.
+  - `_FullDaySchedulePage`: renders chronological work blocks, breaks, and editable Google Calendar blocks (`_ExternalEventSheet` propagates edits/deletes back to linked local tasks), unified Sync button, and a confirmation prompt (`Local only` vs `Delete both`) when deleting synced tasks.
+  - `_TaskEntryCard`, `_BatchPlanSheet` (`Paste list` with per-item calendar switcher chip), & `_TaskListTile`: single-task creation, batch paste-and-preview entry, Today's tasks, `Upcoming` tasks; tap any task (`InkWell`) to edit (`_AddTaskSheet` preserves `googleEventId`/`googleCalendarId` and lets flexible tasks pick a `Set time` to pin a start time), checkbox to mark done, trash icon to delete.
   - `_AddTaskSheet`: modal bottom sheet wrapped in `SafeArea(top: false, ...)` for creating or editing a `GridTask` with quick duration preset chips.
-  - `_WeekPreview` & `_DayPreview`: Mon–Sun weekly strip with dot indicators (including external calendar events), directly editable Google Calendar events for the selected day, and a non-today schedule link.
+  - `_WeekPreview` & consistent Calendar event list: Mon–Sun weekly strip with dot indicators, all timed Google Calendar events for the selected day (including linked ones, editable inline), and a non-today schedule link.
 
 ---
 
 ## 6. Local SQLite Schemas
 
-1. **`grid_vault.db` (v4)** — managed by [cycle_store.dart](file:///c:/Users/Levovo/Projects/grid_vault/lib/cycle_store.dart):
+1. **`grid_vault.db` (v5)** — managed by [cycle_store.dart](file:///c:/Users/Levovo/Projects/grid_vault/lib/cycle_store.dart):
    - `cycle`: cycle starting default, available funds, and `CycleRules` (`midMonthPayDay`, H-1 rule).
-   - `commitments`: fixed recurring commitments for the cycle.
+   - `commitments`: fixed recurring bills and Cycle 1 Jago pockets (`kind`: `fixedCommitment`/`jagoPocket`, `cycle_scope`: `everyCycle`/`cycle1`/`cycle2`).
    - `budget_categories`: flexible categories (`Transport`, `Food`, etc.) with `kind` (`adjustable` / `normal`) and budgeted cap.
    - `daily_expenses`: logged expenses linked to a category.
 
-2. **`grid_tasks.db` (v4)** — managed by [task_store.dart](file:///c:/Users/Levovo/Projects/grid_vault/lib/task_store.dart):
-   - `tasks`: `id`, `title`, `kind`, `task_date`, `start_minutes`, `duration_minutes`, `is_done`, `calendar`, `google_event_id`, `google_calendar_id`.
+2. **`grid_tasks.db` (v5)** — managed by [task_store.dart](file:///c:/Users/Levovo/Projects/grid_vault/lib/task_store.dart):
+   - `tasks`: `id`, `title`, `kind`, `task_date`, `start_minutes`, `duration_minutes`, `is_done`, `calendar`, `google_event_id`, `google_calendar_id`, `updated_at`.
    - `planner_settings`: single-row configuration (`day_start_minutes`, `break_minutes`, `allow_past_midnight`).
 
 ---
@@ -333,19 +333,19 @@ Run anytime with `flutter test`:
 
 - [test/money_test.dart](file:///c:/Users/Levovo/Projects/grid_vault/test/money_test.dart) — Rupiah formatting, parsing, subtraction, and overflow protection in `RupiahInputFormatter`.
 - [test/cycle_dates_test.dart](file:///c:/Users/Levovo/Projects/grid_vault/test/cycle_dates_test.dart) — Cycle 1/2 date math, `H-1` payout-day behavior, daily allowance calculation.
-- [test/cycle_store_test.dart](file:///c:/Users/Levovo/Projects/grid_vault/test/cycle_store_test.dart) — `grid_vault.db` persistence, recording/deleting expenses, migration checks.
+- [test/cycle_store_test.dart](file:///c:/Users/Levovo/Projects/grid_vault/test/cycle_store_test.dart) — `grid_vault.db` persistence, recording/deleting expenses, cycle rollover (`startNewCycle`), per-cycle commitments & Cycle 1 Jago pockets (`v4→v5` migration).
 - [test/day_planner_test.dart](file:///c:/Users/Levovo/Projects/grid_vault/test/day_planner_test.dart) — Fixed-class pinning, `externalBusyBlocks` avoidance, flexible block slotting, short break insertion, past-midnight overflow.
-- [test/task_store_test.dart](file:///c:/Users/Levovo/Projects/grid_vault/test/task_store_test.dart) — `grid_tasks.db` CRUD, task validation, `planner_settings` roundtrip, sync link persistence & v3→v4 migration.
-- [test/calendar_sync_test.dart](file:///c:/Users/Levovo/Projects/grid_vault/test/calendar_sync_test.dart) — Draft filtering, `externalBlocksForDate`, `filterExternalCalendarEvents`, RFC3339 timestamps without `location`, create/update-in-place/skip/missing-calendar sync behavior.
-- [test/task_parser_test.dart](file:///c:/Users/Levovo/Projects/grid_vault/test/task_parser_test.dart) — Offline multi-line & semicolon batch task parsing (durations, times, dates, calendar inference).
-- [test/grid_dashboard_test.dart](file:///c:/Users/Levovo/Projects/grid_vault/test/grid_dashboard_test.dart) — Add/edit/complete/delete tasks (including synced task remote-delete prompt), `Paste list` batch review sheet, week selector, Calendar card inline event editing, schedule screen, Calendar Review & Publish sheet, and sync pull into Today & schedule.
-- [test/widget_test.dart](file:///c:/Users/Levovo/Projects/grid_vault/test/widget_test.dart) — Top-level `MyApp` shell smoke test (navigation tabs + Vault/Grid flow).
+- [test/task_store_test.dart](file:///c:/Users/Levovo/Projects/grid_vault/test/task_store_test.dart) — `grid_tasks.db` CRUD, task validation, `planner_settings` roundtrip, sync link & `updated_at` persistence (`setDone` preservation, unlink, v4→v5 migration).
+- [test/calendar_sync_test.dart](file:///c:/Users/Levovo/Projects/grid_vault/test/calendar_sync_test.dart) — Draft filtering, newest-timestamp-wins reconciliation (`reconcileSyncedTasksWithRemote`, `pullAndReconcileCalendar`), `externalBlocksForDate`, `filterExternalCalendarEvents`, RFC3339 timestamps without `location`, create/update-in-place/skip/missing-calendar sync behavior.
+- [test/task_parser_test.dart](file:///c:/Users/Levovo/Projects/grid_vault/test/task_parser_test.dart) — Offline multi-line & semicolon batch task parsing (`for`/`selama` duration stripping, clock & time-of-day phrases including `night`/`late night`, dates, 5-tier calendar inference).
+- [test/grid_dashboard_test.dart](file:///c:/Users/Levovo/Projects/grid_vault/test/grid_dashboard_test.dart) — Add/edit/complete/delete tasks (preserving sync link on edit, `Set time` on flexible tasks, synced task remote-delete prompt), `Paste list` batch review sheet + calendar switcher, week selector, consistent Calendar card event list, schedule screen, and unified Sync + newest-timestamp-wins pull/review flow.
+- [test/widget_test.dart](file:///c:/Users/Levovo/Projects/grid_vault/test/widget_test.dart) — Top-level `MyApp` shell smoke test, Vault cycle setup/budgets/expenses, `CycleSettingsPage` Cycle 1 Jago pockets + per-cycle commitments, and `New cycle` rollover flow.
 
 ---
 
 ## Update Log
 
-- **2026-12-07 (Option C Step 1 + Calendar Card Polish):** Refactored Grid's `Tasks` header and `Calendar` section (removed duplicate schedule button, added inline editable Google Calendar event cards in `Calendar`, added non-today `Open <day> schedule` link), and added offline batch parsing (`lib/task_parser.dart` + `_BatchPlanSheet` `Paste list` flow) (`69/69` tests passing, `0` analyzer issues).
+- **2026-12-07 (Vault Per-Cycle Commitments & Jago Pockets + Unified Sync & Parser):** Moved Cycle 1 Bank Jago pockets (`CommitmentKind.jagoPocket`) and per-cycle bill scopes (`Every cycle`, `Cycle 1`, `Cycle 2`) into `CycleSettingsPage` (`grid_vault.db` v5) and added `New cycle` rollover (`CycleStore.startNewCycle`); merged Grid Sync & Publish into one unified `Sync` action with newest-timestamp-wins (`grid_tasks.db` v5), fixed `_AddTaskSheet` link preservation and flexible-task `Set time` picking, showed all timed events in the Calendar card, and added `'for'`/`'selama'`, `'night'`/`'late night'` & 5-tier calendar inference to `task_parser.dart` (`86/86` tests passing, `0` analyzer issues).
 - **2026-12-07:** Completed two-way Grid Calendar Sync (`fetchEventsForRange`, `externalBlocksForDate`, `filterExternalCalendarEvents`, `deleteEvent`, `updateExternalEvent`), Today/week external visibility, synced-task delete prompt (`Local only` vs `Delete both`), and `_ExternalEventSheet` (`63/63` tests passing, `0` analyzer issues).
 - **2026-12-07 (earlier):** Added Grid Google Calendar sync (`lib/calendar_sync.dart`), `grid_tasks.db` v4 sync links, `CalendarSyncSettingsPage`, and `_CalendarReviewSheet` explicit review & push-only publish (`57/57` tests passing, `0` analyzer issues).
 - **2026-12-06:** Expanded into a Python-to-Dart & Flutter learning guide alongside the architecture, file map, schemas, and test map. Covers the post-audit state (52/52 tests passing, 0 analyzer issues): `RupiahInputFormatter` overflow safety, owned `CycleStore` disposal, `SafeArea` + error snackbars in `GridDashboard`, and shared `_prepareTask` validation in `TaskStore`.

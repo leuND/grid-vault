@@ -30,6 +30,13 @@ class SettingsPage extends StatelessWidget {
       final cycle = await cycleStore.load();
       if (!context.mounted) return;
       final totalSpent = sumRupiah(cycle.expenses.map((e) => e.amount)) ?? 0;
+      final activeCycleNumber = computeCycleStatus(
+        (clock ?? DateTime.now)(),
+        rules: CycleRules(
+          cycle2PayoutDay: cycle.cycle2PayoutDay,
+          h1RuleEnabled: cycle.h1RuleEnabled,
+        ),
+      ).cycleNumber;
       final saved = await Navigator.of(context).push<CycleData>(
         MaterialPageRoute(
           builder: (_) => CycleSettingsPage(
@@ -41,6 +48,7 @@ class SettingsPage extends StatelessWidget {
             initialCommitments: cycle.commitments,
             budgetCategories: cycle.budgetCategories,
             totalSpent: totalSpent,
+            activeCycleNumber: activeCycleNumber,
           ),
         ),
       );
@@ -153,7 +161,7 @@ class SettingsPage extends StatelessWidget {
             leading: const Icon(Icons.account_balance_wallet_outlined),
             title: const Text('Cycle & fixed commitments'),
             subtitle: const Text(
-              'Starting funds, mid-cycle balance, and fixed bills',
+              'Starting funds, fixed bills, and Cycle 1 Jago pockets',
             ),
             trailing: const Icon(Icons.chevron_right),
             onTap: () => _openCycleSettings(context),
@@ -213,6 +221,7 @@ class CycleSettingsPage extends StatefulWidget {
     this.initialCommitments = const [],
     this.budgetCategories = const [],
     this.totalSpent = 0,
+    this.activeCycleNumber = 1,
   });
 
   final CycleStore store;
@@ -223,6 +232,7 @@ class CycleSettingsPage extends StatefulWidget {
   final List<Commitment> initialCommitments;
   final List<BudgetCategory> budgetCategories;
   final int totalSpent;
+  final int activeCycleNumber;
 
   @override
   State<CycleSettingsPage> createState() => _CycleSettingsPageState();
@@ -232,6 +242,7 @@ class _CycleSettingsPageState extends State<CycleSettingsPage> {
   late final TextEditingController _defaultFundsController;
   late final TextEditingController _cycleFundsController;
   late List<_CommitmentInput> _commitments;
+  late List<_CommitmentInput> _jagoPockets;
   bool _isSaving = false;
   bool _submitted = false;
   String? _saveError;
@@ -250,10 +261,22 @@ class _CycleSettingsPageState extends State<CycleSettingsPage> {
           : formatRupiah(widget.initialFunds!),
     );
     _commitments = widget.initialCommitments
+        .where((entry) => entry.kind == CommitmentKind.fixedCommitment)
         .map(
           (entry) => _CommitmentInput(
             category: entry.category,
             amount: formatRupiah(entry.amount),
+            cycle: entry.cycle,
+          ),
+        )
+        .toList();
+    _jagoPockets = widget.initialCommitments
+        .where((entry) => entry.kind == CommitmentKind.jagoPocket)
+        .map(
+          (entry) => _CommitmentInput(
+            category: entry.category,
+            amount: formatRupiah(entry.amount),
+            cycle: CommitmentCycle.cycle1,
           ),
         )
         .toList();
@@ -268,22 +291,39 @@ class _CycleSettingsPageState extends State<CycleSettingsPage> {
 
   int? get _cycleFunds => parseRupiah(_cycleFundsController.text);
 
+  Iterable<_CommitmentInput> get _activeEntries sync* {
+    for (final entry in _commitments) {
+      final applies = switch (entry.cycle) {
+        CommitmentCycle.everyCycle => true,
+        CommitmentCycle.cycle1 => widget.activeCycleNumber == 1,
+        CommitmentCycle.cycle2 => widget.activeCycleNumber == 2,
+      };
+      if (applies) yield entry;
+    }
+    if (widget.activeCycleNumber == 1) {
+      yield* _jagoPockets;
+    }
+  }
+
   int? get _reservedTotal => sumRupiah(
-    _commitments.map((entry) => parseRupiah(entry.amountController.text)),
+    _activeEntries.map((entry) => parseRupiah(entry.amountController.text)),
   );
 
   int? get _availableToPlan => availableRupiah(
     _cycleFunds,
-    _commitments.map((entry) => parseRupiah(entry.amountController.text)),
+    _activeEntries.map((entry) => parseRupiah(entry.amountController.text)),
   );
 
-  bool get _hasValidCommitments {
-    return _commitments.every(
+  bool _hasValidEntries(List<_CommitmentInput> entries) {
+    return entries.every(
       (entry) =>
           entry.categoryController.text.trim().isNotEmpty &&
           parseRupiah(entry.amountController.text) != null,
     );
   }
+
+  bool get _hasValidCommitments =>
+      _hasValidEntries(_commitments) && _hasValidEntries(_jagoPockets);
 
   int get _adjustableBudgetTotal =>
       sumRupiah(
@@ -312,6 +352,27 @@ class _CycleSettingsPageState extends State<CycleSettingsPage> {
     entry.dispose();
   }
 
+  void _addJagoPocket() {
+    setState(() {
+      _jagoPockets.add(
+        _CommitmentInput(
+          category: '',
+          amount: '',
+          cycle: CommitmentCycle.cycle1,
+        ),
+      );
+      _saveError = null;
+    });
+  }
+
+  void _removeJagoPocket(_CommitmentInput entry) {
+    setState(() {
+      _jagoPockets.remove(entry);
+      _saveError = null;
+    });
+    entry.dispose();
+  }
+
   Future<void> _saveCycle() async {
     setState(() {
       _submitted = true;
@@ -333,22 +394,32 @@ class _CycleSettingsPageState extends State<CycleSettingsPage> {
 
     setState(() => _isSaving = true);
     try {
+      final combinedCommitments = [
+        for (final entry in _commitments)
+          Commitment(
+            category: entry.categoryController.text.trim(),
+            amount: parseRupiah(entry.amountController.text)!,
+            kind: CommitmentKind.fixedCommitment,
+            cycle: entry.cycle,
+          ),
+        for (final entry in _jagoPockets)
+          Commitment(
+            category: entry.categoryController.text.trim(),
+            amount: parseRupiah(entry.amountController.text)!,
+            kind: CommitmentKind.jagoPocket,
+            cycle: CommitmentCycle.cycle1,
+          ),
+      ];
       final saved = await widget.store.save(
         CycleData(
           funds: funds,
           defaultFunds: _defaultFunds,
           cycle2PayoutDay: widget.initialCycle2PayoutDay,
           h1RuleEnabled: widget.initialH1RuleEnabled,
-          commitments: _commitments
-              .map(
-                (entry) => Commitment(
-                  category: entry.categoryController.text.trim(),
-                  amount: parseRupiah(entry.amountController.text)!,
-                ),
-              )
-              .toList(),
+          commitments: combinedCommitments,
           budgetCategories: widget.budgetCategories,
         ),
+        activeCycleNumber: widget.activeCycleNumber,
       );
       if (!mounted) return;
       Navigator.of(context).pop(saved);
@@ -367,6 +438,9 @@ class _CycleSettingsPageState extends State<CycleSettingsPage> {
     _defaultFundsController.dispose();
     _cycleFundsController.dispose();
     for (final entry in _commitments) {
+      entry.dispose();
+    }
+    for (final entry in _jagoPockets) {
       entry.dispose();
     }
     super.dispose();
@@ -467,13 +541,55 @@ class _CycleSettingsPageState extends State<CycleSettingsPage> {
             icon: const Icon(Icons.add),
             label: const Text('Add fixed commitment'),
           ),
+          const Divider(height: 24),
+          Text(
+            'Jago pockets (Cycle 1)',
+            style: Theme.of(context).textTheme.titleSmall,
+          ),
+          const SizedBox(height: 2),
+          Text(
+            'Monthly savings & emergency set-asides — deducted in Cycle 1 only.',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+          if (widget.activeCycleNumber != 1) ...[
+            const SizedBox(height: 2),
+            Text(
+              'Cycle 2 active — Jago pockets apply on Cycle 1.',
+              style: Theme.of(context).textTheme.bodySmall
+                  ?.copyWith(color: Theme.of(context).colorScheme.primary),
+            ),
+          ],
+          const SizedBox(height: 4),
+          if (_jagoPockets.isEmpty)
+            const Text('No Jago pockets yet.')
+          else
+            for (var index = 0; index < _jagoPockets.length; index++)
+              _buildReserveRow(
+                entry: _jagoPockets[index],
+                categoryKey: Key('jago-pocket-category-$index'),
+                amountKey: Key('jago-pocket-amount-$index'),
+                labelText: 'Pocket',
+                hintText: 'e.g. Monthly saving',
+                emptyCategoryError: 'Enter a pocket name.',
+                removeTooltip: 'Remove Jago pocket',
+                onRemove: () => _removeJagoPocket(_jagoPockets[index]),
+                appliesThisCycle: widget.activeCycleNumber == 1,
+                funds: cycleFunds,
+                reservedTotal: reservedTotal,
+              ),
+          TextButton.icon(
+            key: const Key('add-jago-pocket'),
+            onPressed: _addJagoPocket,
+            icon: const Icon(Icons.add),
+            label: const Text('Add Jago pocket'),
+          ),
           if (reserveExceedsFunds)
             Text(
               'Commitments cannot exceed cycle funds.',
               style: TextStyle(color: errorColor),
             ),
           const SizedBox(height: 16),
-          const Text('Available to plan this cycle'),
+          Text('Available to plan (Cycle ${widget.activeCycleNumber})'),
           const SizedBox(height: 4),
           Text(
             availableToPlan == null
@@ -528,6 +644,62 @@ class _CycleSettingsPageState extends State<CycleSettingsPage> {
     int? funds,
     int? reservedTotal,
   ) {
+    final appliesThisCycle = switch (entry.cycle) {
+      CommitmentCycle.everyCycle => true,
+      CommitmentCycle.cycle1 => widget.activeCycleNumber == 1,
+      CommitmentCycle.cycle2 => widget.activeCycleNumber == 2,
+    };
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _buildReserveRow(
+          entry: entry,
+          categoryKey: Key('commitment-category-$index'),
+          amountKey: Key('commitment-amount-$index'),
+          labelText: 'Commitment',
+          emptyCategoryError: 'Enter a commitment.',
+          removeTooltip: 'Remove commitment',
+          onRemove: () => _removeCommitment(entry),
+          appliesThisCycle: appliesThisCycle,
+          funds: funds,
+          reservedTotal: reservedTotal,
+        ),
+        const SizedBox(height: 4),
+        Wrap(
+          spacing: 8,
+          children: [
+            for (final cycleOption in CommitmentCycle.values)
+              ChoiceChip(
+                key: Key('commitment-cycle-$index-${cycleOption.name}'),
+                label: Text(_cycleLabel(cycleOption)),
+                visualDensity: VisualDensity.compact,
+                selected: entry.cycle == cycleOption,
+                onSelected: (_) {
+                  setState(() {
+                    entry.cycle = cycleOption;
+                    _saveError = null;
+                  });
+                },
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildReserveRow({
+    required _CommitmentInput entry,
+    required Key categoryKey,
+    required Key amountKey,
+    required String labelText,
+    String? hintText,
+    required String emptyCategoryError,
+    required String removeTooltip,
+    required VoidCallback onRemove,
+    required bool appliesThisCycle,
+    required int? funds,
+    required int? reservedTotal,
+  }) {
     final category = entry.categoryController.text.trim();
     final amountInput = entry.amountController.text;
     final amount = parseRupiah(amountInput);
@@ -535,7 +707,10 @@ class _CycleSettingsPageState extends State<CycleSettingsPage> {
     final invalidCategory = _submitted && category.isEmpty;
     final invalidEmptyAmount = _submitted && amountInput.trim().isEmpty;
     final exceedsFunds =
-        funds != null && reservedTotal != null && reservedTotal > funds;
+        appliesThisCycle &&
+        funds != null &&
+        reservedTotal != null &&
+        reservedTotal > funds;
     return Padding(
       padding: const EdgeInsets.only(top: 8),
       child: Row(
@@ -544,12 +719,13 @@ class _CycleSettingsPageState extends State<CycleSettingsPage> {
           Expanded(
             flex: 3,
             child: TextField(
-              key: Key('commitment-category-$index'),
+              key: categoryKey,
               controller: entry.categoryController,
               onChanged: (_) => _onChanged(),
               decoration: InputDecoration(
-                labelText: 'Commitment',
-                errorText: invalidCategory ? 'Enter a commitment.' : null,
+                labelText: labelText,
+                hintText: hintText,
+                errorText: invalidCategory ? emptyCategoryError : null,
               ),
             ),
           ),
@@ -557,7 +733,7 @@ class _CycleSettingsPageState extends State<CycleSettingsPage> {
           Expanded(
             flex: 2,
             child: TextField(
-              key: Key('commitment-amount-$index'),
+              key: amountKey,
               controller: entry.amountController,
               onChanged: (_) => _onChanged(),
               keyboardType: const TextInputType.numberWithOptions(
@@ -576,13 +752,21 @@ class _CycleSettingsPageState extends State<CycleSettingsPage> {
             ),
           ),
           IconButton(
-            tooltip: 'Remove commitment',
-            onPressed: () => _removeCommitment(entry),
+            tooltip: removeTooltip,
+            onPressed: onRemove,
             icon: const Icon(Icons.remove_circle_outline),
           ),
         ],
       ),
     );
+  }
+
+  String _cycleLabel(CommitmentCycle cycle) {
+    return switch (cycle) {
+      CommitmentCycle.everyCycle => 'Every cycle',
+      CommitmentCycle.cycle1 => 'Cycle 1',
+      CommitmentCycle.cycle2 => 'Cycle 2',
+    };
   }
 }
 
@@ -641,15 +825,9 @@ class _CycleDatesSettingsPageState extends State<CycleDatesSettingsPage> {
 
     setState(() => _isSaving = true);
     try {
-      final saved = await widget.store.save(
-        CycleData(
-          funds: widget.initialCycle.funds,
-          defaultFunds: widget.initialCycle.defaultFunds,
-          cycle2PayoutDay: payoutDay,
-          h1RuleEnabled: _h1RuleEnabled,
-          commitments: widget.initialCycle.commitments,
-          budgetCategories: widget.initialCycle.budgetCategories,
-        ),
+      final saved = await widget.store.saveCycleRules(
+        cycle2PayoutDay: payoutDay,
+        h1RuleEnabled: _h1RuleEnabled,
       );
       if (!mounted) return;
       Navigator.of(context).pop(saved);
@@ -1179,12 +1357,16 @@ class _CalendarSyncSettingsPageState extends State<CalendarSyncSettingsPage> {
 }
 
 class _CommitmentInput {
-  _CommitmentInput({required String category, required String amount})
-    : categoryController = TextEditingController(text: category),
-      amountController = TextEditingController(text: amount);
+  _CommitmentInput({
+    required String category,
+    required String amount,
+    this.cycle = CommitmentCycle.everyCycle,
+  }) : categoryController = TextEditingController(text: category),
+       amountController = TextEditingController(text: amount);
 
   final TextEditingController categoryController;
   final TextEditingController amountController;
+  CommitmentCycle cycle;
 
   void dispose() {
     categoryController.dispose();

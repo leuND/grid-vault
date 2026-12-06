@@ -82,44 +82,40 @@ class _GridDashboardState extends State<GridDashboard> {
     return toUtc.difference(fromUtc).inDays ~/ 7;
   }
 
-  Future<void> _loadRemoteEvents({bool interactive = false}) async {
+  Future<void> _syncCalendar() async {
     if (_syncingCalendar) return;
     setState(() => _syncingCalendar = true);
     try {
-      final account = interactive
-          ? (await _calendarSyncService.currentAccount() ??
-                await _calendarSyncService.signIn())
-          : await _calendarSyncService.currentAccount();
-      if (account == null) {
-        if (mounted) setState(() => _syncingCalendar = false);
-        return;
-      }
-      final today = _today();
-      final events = await _calendarSyncService.fetchEventsForRange(
-        start: today.subtract(const Duration(days: 7)),
-        end: today.add(const Duration(days: 21)),
+      await _runUnifiedCalendarSync(
+        context: context,
+        today: _today(),
+        targetDate: _selectedDate,
+        store: _store,
+        service: _calendarSyncService,
+        plannerSettings: _plannerSettings,
+        onPulled: (allTasks, remoteEvents) async {
+          if (!mounted) return;
+          setState(() {
+            _tasks = allTasks;
+            _remoteEvents = remoteEvents;
+          });
+        },
+        onPullFinished: () {
+          if (mounted) {
+            setState(() => _syncingCalendar = false);
+          }
+        },
       );
-      if (!mounted) return;
-      setState(() {
-        _remoteEvents = events;
-        _syncingCalendar = false;
-      });
-      if (interactive) {
-        final active = filterExternalCalendarEvents(events, _tasks);
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Loaded ${active.length} Google Calendar events.'),
-          ),
-        );
-      }
     } catch (error) {
       debugPrint('Failed to sync Google Calendar: $error');
-      if (!mounted) return;
-      setState(() => _syncingCalendar = false);
-      if (interactive) {
+      if (mounted) {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text('Calendar sync failed: $error')));
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _syncingCalendar = false);
       }
     }
   }
@@ -318,6 +314,9 @@ class _GridDashboardState extends State<GridDashboard> {
 
     try {
       await _store.delete(id);
+      if (deleteRemote && task.googleEventId != null) {
+        _removeRemoteEvent(task.googleEventId!);
+      }
       await _loadTasks();
       return true;
     } catch (error) {
@@ -356,6 +355,14 @@ class _GridDashboardState extends State<GridDashboard> {
       service: _calendarSyncService,
     );
     if (outcome == null || !mounted) return;
+    await _syncEditedRemoteEventToLinkedTask(
+      store: _store,
+      tasks: _tasks,
+      previousEventId: existing.eventId,
+      outcome: outcome,
+    );
+    await _loadTasks();
+    if (!mounted) return;
     if (outcome.deleted) {
       _removeRemoteEvent(existing.eventId);
       return;
@@ -379,8 +386,17 @@ class _GridDashboardState extends State<GridDashboard> {
           store: _store,
           calendarSyncService: _calendarSyncService,
           externalEvents: externalEvents,
+          loadExternalEvents: () =>
+              filterExternalCalendarEvents(_remoteEvents, _tasks),
           onExternalEventUpdated: _replaceRemoteEvent,
           onExternalEventDeleted: _removeRemoteEvent,
+          onSyncCompleted: (allTasks, remoteEvents) {
+            if (!mounted) return;
+            setState(() {
+              _tasks = allTasks;
+              _remoteEvents = remoteEvents;
+            });
+          },
           onTasksUpdated: _loadTasks,
           onToggleDone: _toggleDone,
           onDelete: _deleteTask,
@@ -416,16 +432,18 @@ class _GridDashboardState extends State<GridDashboard> {
     );
     final externalEvents = filterExternalCalendarEvents(_remoteEvents, _tasks);
     final todayExternalBlocks = externalBlocksForDate(today, externalEvents);
-    final selectedExternalBlocks = externalBlocksForDate(
+    final selectedCalendarBlocks = externalBlocksForDate(
       _selectedDate,
-      externalEvents,
+      _remoteEvents,
     );
     final datesWithTasks = {
       ..._tasks.map((task) => task.date),
-      ...externalEvents.map(
-        (event) =>
-            DateTime(event.start.year, event.start.month, event.start.day),
-      ),
+      ..._remoteEvents
+          .where((event) => !event.isAllDay)
+          .map(
+            (event) =>
+                DateTime(event.start.year, event.start.month, event.start.day),
+          ),
     };
 
     return ListView(
@@ -447,9 +465,7 @@ class _GridDashboardState extends State<GridDashboard> {
                     )
                   : const Icon(Icons.sync),
               tooltip: 'Sync Google Calendar',
-              onPressed: _syncingCalendar
-                  ? null
-                  : () => _loadRemoteEvents(interactive: true),
+              onPressed: _syncingCalendar ? null : _syncCalendar,
             ),
           ],
         ),
@@ -483,7 +499,7 @@ class _GridDashboardState extends State<GridDashboard> {
                     visualDensity: VisualDensity.compact,
                   ),
                   icon: const Icon(Icons.playlist_add, size: 18),
-                  label: const Text('Paste list'),
+                  label: const Text('List'),
                 ),
               ],
             ),
@@ -583,17 +599,17 @@ class _GridDashboardState extends State<GridDashboard> {
             });
           },
         ),
-        if (selectedExternalBlocks.isNotEmpty) ...[
+        if (selectedCalendarBlocks.isNotEmpty) ...[
           const SizedBox(height: 12),
           for (
             var index = 0;
-            index < selectedExternalBlocks.length;
+            index < selectedCalendarBlocks.length;
             index++
           ) ...[
             if (index > 0) const SizedBox(height: 8),
             _buildCalendarExternalEventTile(
-              selectedExternalBlocks[index],
-              externalEvents,
+              selectedCalendarBlocks[index],
+              _remoteEvents,
               colors,
             ),
           ],
@@ -776,8 +792,10 @@ class _FullDaySchedulePage extends StatefulWidget {
     required this.store,
     required this.calendarSyncService,
     this.externalEvents = const [],
+    required this.loadExternalEvents,
     required this.onExternalEventUpdated,
     required this.onExternalEventDeleted,
+    required this.onSyncCompleted,
     required this.onTasksUpdated,
     required this.onToggleDone,
     required this.onDelete,
@@ -790,9 +808,15 @@ class _FullDaySchedulePage extends StatefulWidget {
   final TaskStore store;
   final CalendarSyncService calendarSyncService;
   final List<RemoteCalendarEvent> externalEvents;
+  final List<RemoteCalendarEvent> Function() loadExternalEvents;
   final void Function(String previousEventId, RemoteCalendarEvent updated)
   onExternalEventUpdated;
   final ValueChanged<String> onExternalEventDeleted;
+  final void Function(
+    List<GridTask> allTasks,
+    List<RemoteCalendarEvent> remoteEvents,
+  )
+  onSyncCompleted;
   final Future<void> Function() onTasksUpdated;
   final Future<void> Function(GridTask task, bool isDone) onToggleDone;
   final Future<bool> Function(GridTask task) onDelete;
@@ -804,6 +828,7 @@ class _FullDaySchedulePage extends StatefulWidget {
 class _FullDaySchedulePageState extends State<_FullDaySchedulePage> {
   late List<GridTask> _tasks;
   late List<RemoteCalendarEvent> _externalEvents;
+  bool _syncingCalendar = false;
 
   @override
   void initState() {
@@ -828,29 +853,54 @@ class _FullDaySchedulePageState extends State<_FullDaySchedulePage> {
     });
   }
 
-  Future<void> _openPublishSheet(List<CalendarDraftEvent> drafts) async {
-    final result = await showModalBottomSheet<PublishResult>(
-      context: context,
-      isScrollControlled: true,
-      builder: (_) => _CalendarReviewSheet(
-        date: widget.date,
-        initialDrafts: drafts,
-        service: widget.calendarSyncService,
+  Future<void> _syncCalendar() async {
+    if (_syncingCalendar) return;
+    setState(() => _syncingCalendar = true);
+    try {
+      final now = DateTime.now();
+      final today = DateTime(now.year, now.month, now.day);
+      final normalized = DateTime(
+        widget.date.year,
+        widget.date.month,
+        widget.date.day,
+      );
+      await _runUnifiedCalendarSync(
+        context: context,
+        today: today,
+        targetDate: widget.date,
         store: widget.store,
-        onSynced: _reloadDayTasks,
-      ),
-    );
-    if (result == null || !mounted) return;
-    final parts = <String>[
-      if (result.created > 0) '${result.created} created',
-      if (result.updated > 0) '${result.updated} updated',
-      if (result.skipped > 0) '${result.skipped} skipped',
-    ];
-    final summary = parts.isEmpty
-        ? 'No events selected.'
-        : 'Calendar published: ${parts.join(', ')}.';
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(summary)));
+        service: widget.calendarSyncService,
+        plannerSettings: widget.plannerSettings,
+        onPulled: (allTasks, remoteEvents) async {
+          widget.onSyncCompleted(allTasks, remoteEvents);
+          if (!mounted) return;
+          final refreshed =
+              allTasks.where((task) => task.date == normalized).toList()
+                ..sort(_compareTasks);
+          final external = filterExternalCalendarEvents(remoteEvents, allTasks);
+          setState(() {
+            _tasks = refreshed;
+            _externalEvents = external;
+          });
+        },
+        onPullFinished: () {
+          if (mounted) {
+            setState(() => _syncingCalendar = false);
+          }
+        },
+      );
+    } catch (error) {
+      debugPrint('Failed to sync Google Calendar: $error');
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Calendar sync failed: $error')));
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _syncingCalendar = false);
+      }
+    }
   }
 
   Future<void> _openExternalEventSheet(RemoteCalendarEvent existing) async {
@@ -860,6 +910,13 @@ class _FullDaySchedulePageState extends State<_FullDaySchedulePage> {
       service: widget.calendarSyncService,
     );
     if (outcome == null || !mounted) return;
+    await _syncEditedRemoteEventToLinkedTask(
+      store: widget.store,
+      previousEventId: existing.eventId,
+      outcome: outcome,
+    );
+    await _reloadDayTasks();
+    if (!mounted) return;
     if (outcome.deleted) {
       setState(() {
         _externalEvents = _externalEvents
@@ -896,6 +953,7 @@ class _FullDaySchedulePageState extends State<_FullDaySchedulePage> {
     if (!deleted || !mounted) return;
     setState(() {
       _tasks = _tasks.where((item) => item.id != task.id).toList();
+      _externalEvents = widget.loadExternalEvents();
     });
   }
 
@@ -913,21 +971,23 @@ class _FullDaySchedulePageState extends State<_FullDaySchedulePage> {
             settings: widget.plannerSettings,
             externalBusyBlocks: externalBlocks,
           );
-    final drafts = plan == null
-        ? const <CalendarDraftEvent>[]
-        : buildCalendarDrafts(widget.date, plan);
 
     return Scaffold(
       appBar: AppBar(
         title: Text(title),
         actions: [
-          if (drafts.isNotEmpty)
-            IconButton(
-              key: const Key('schedule-publish-calendar'),
-              icon: const Icon(Icons.cloud_upload_outlined),
-              tooltip: 'Review & publish to Google Calendar',
-              onPressed: () => _openPublishSheet(drafts),
-            ),
+          IconButton(
+            key: const Key('schedule-sync-calendar'),
+            icon: _syncingCalendar
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.sync),
+            tooltip: 'Sync with Google Calendar',
+            onPressed: _syncingCalendar ? null : _syncCalendar,
+          ),
         ],
       ),
       body: plan == null
@@ -1083,6 +1143,202 @@ class _FullDaySchedulePageState extends State<_FullDaySchedulePage> {
   }
 }
 
+Future<void> _syncEditedRemoteEventToLinkedTask({
+  required TaskStore store,
+  List<GridTask>? tasks,
+  required String previousEventId,
+  required ({bool deleted, RemoteCalendarEvent? event}) outcome,
+}) async {
+  final sourceTasks = tasks ?? await store.loadAll();
+  final linked = sourceTasks
+      .where((task) => task.googleEventId == previousEventId)
+      .firstOrNull;
+  if (linked == null || linked.id == null) return;
+  if (outcome.deleted) {
+    await store.setCalendarSyncLink(
+      linked.id!,
+      googleEventId: null,
+      googleCalendarId: null,
+    );
+    return;
+  }
+  final updated = outcome.event;
+  if (updated == null) return;
+  final startLocal = updated.start.toLocal();
+  final endLocal = updated.end.toLocal();
+  final date = DateTime(startLocal.year, startLocal.month, startLocal.day);
+  final startMinutes = startLocal.hour * 60 + startLocal.minute;
+  final rawDuration = endLocal.difference(startLocal).inMinutes;
+  final durationMinutes = rawDuration <= 0 ? 60 : rawDuration.clamp(1, 24 * 60);
+  await store.update(
+    linked.copyWith(
+      title: updated.title.trim().isEmpty ? linked.title : updated.title.trim(),
+      kind: TaskKind.fixedClass,
+      date: date,
+      startMinutes: startMinutes,
+      durationMinutes: durationMinutes,
+      calendar: updated.calendar,
+      googleEventId: updated.eventId,
+      googleCalendarId: updated.calendarId,
+    ),
+    updatedAt: updated.updatedAt ?? DateTime.now().toUtc(),
+  );
+}
+
+Future<void> _runUnifiedCalendarSync({
+  required BuildContext context,
+  required DateTime today,
+  required DateTime targetDate,
+  required TaskStore store,
+  required CalendarSyncService service,
+  required PlannerSettings plannerSettings,
+  required Future<void> Function(
+    List<GridTask> allTasks,
+    List<RemoteCalendarEvent> remoteEvents,
+  )
+  onPulled,
+  required VoidCallback onPullFinished,
+}) async {
+  var account = await service.currentAccount();
+  account ??= await service.signIn();
+  if (account == null) {
+    onPullFinished();
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(
+        const SnackBar(content: Text('Google sign-in cancelled.')),
+      );
+    return;
+  }
+
+  final defaultStart = today.subtract(const Duration(days: 7));
+  final defaultEnd = today.add(const Duration(days: 21));
+  final targetDay = DateTime(targetDate.year, targetDate.month, targetDate.day);
+  final targetEnd = DateTime(
+    targetDay.year,
+    targetDay.month,
+    targetDay.day + 1,
+  );
+  final windowStart = targetDay.isBefore(defaultStart)
+      ? targetDay
+      : defaultStart;
+  final windowEnd = targetEnd.isAfter(defaultEnd) ? targetEnd : defaultEnd;
+  final summary = await pullAndReconcileCalendar(
+    service: service,
+    store: store,
+    windowStart: windowStart,
+    windowEnd: windowEnd,
+  );
+  final allTasks = await store.loadAll();
+  await onPulled(allTasks, summary.remoteEvents);
+  onPullFinished();
+  if (!context.mounted) return;
+
+  final normalizedTarget = targetDay;
+  final dayTasks =
+      allTasks.where((task) => task.date == normalizedTarget).toList()
+        ..sort(_compareTasks);
+  final externalEvents = filterExternalCalendarEvents(
+    summary.remoteEvents,
+    allTasks,
+  );
+  final externalBlocks = externalBlocksForDate(
+    normalizedTarget,
+    externalEvents,
+  );
+  final plan = dayTasks.isEmpty && externalBlocks.isEmpty
+      ? null
+      : buildDayPlan(
+          dayTasks,
+          settings: plannerSettings,
+          externalBusyBlocks: externalBlocks,
+        );
+  final drafts = plan == null
+      ? const <CalendarDraftEvent>[]
+      : buildCalendarDrafts(
+          normalizedTarget,
+          plan,
+          inSyncTaskIds: summary.inSyncTaskIds,
+          matchingRemoteEventsById: summary.matchingRemoteEventsById,
+        );
+
+  final timedCount = summary.remoteEvents.where((e) => !e.isAllDay).length;
+  if (drafts.isEmpty) {
+    final pullParts = <String>[
+      '$timedCount ${timedCount == 1 ? 'event' : 'events'}',
+      if (summary.updatedLocallyCount > 0)
+        '${summary.updatedLocallyCount} updated',
+      if (summary.unlinkedCount > 0) '${summary.unlinkedCount} unlinked',
+    ];
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(
+            'Synced with Google Calendar (${pullParts.join(' · ')}).',
+          ),
+        ),
+      );
+    return;
+  }
+
+  final pullSummary = [
+    'Pulled $timedCount ${timedCount == 1 ? 'event' : 'events'}',
+    if (summary.updatedLocallyCount > 0)
+      '${summary.updatedLocallyCount} updated locally',
+    if (summary.unlinkedCount > 0) '${summary.unlinkedCount} unlinked',
+  ].join(' · ');
+
+  final result = await showModalBottomSheet<PublishResult>(
+    context: context,
+    isScrollControlled: true,
+    builder: (_) => _CalendarReviewSheet(
+      date: normalizedTarget,
+      initialDrafts: drafts,
+      service: service,
+      store: store,
+      pullSummary: '$pullSummary.',
+      onSynced: () async {
+        final refreshedTasks = await store.loadAll();
+        var latestRemote = summary.remoteEvents;
+        try {
+          latestRemote = await service.fetchEventsForRange(
+            start: windowStart,
+            end: windowEnd,
+          );
+        } catch (_) {
+          // Keep previously pulled events if post-publish refresh fails.
+        }
+        await onPulled(refreshedTasks, latestRemote);
+      },
+    ),
+  );
+  if (!context.mounted) return;
+  if (result == null) {
+    if (summary.updatedLocallyCount > 0 || summary.unlinkedCount > 0) {
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(
+          const SnackBar(content: Text('Pulled updates from Google Calendar.')),
+        );
+    }
+    return;
+  }
+
+  final parts = <String>[
+    if (result.created > 0) '${result.created} created',
+    if (result.updated > 0) '${result.updated} updated',
+    if (result.skipped > 0) '${result.skipped} skipped',
+  ];
+  final message = parts.isEmpty
+      ? 'No events selected.'
+      : 'Calendar synced: ${parts.join(', ')}.';
+  ScaffoldMessenger.of(context)
+    ..clearSnackBars()
+    ..showSnackBar(SnackBar(content: Text(message)));
+}
+
 RemoteCalendarEvent? _findRemoteEvent(
   List<RemoteCalendarEvent> events,
   String? eventId,
@@ -1199,6 +1455,7 @@ class _CalendarReviewSheet extends StatefulWidget {
     required this.service,
     required this.store,
     required this.onSynced,
+    this.pullSummary,
   });
 
   final DateTime date;
@@ -1206,6 +1463,7 @@ class _CalendarReviewSheet extends StatefulWidget {
   final CalendarSyncService service;
   final TaskStore store;
   final Future<void> Function() onSynced;
+  final String? pullSummary;
 
   @override
   State<_CalendarReviewSheet> createState() => _CalendarReviewSheetState();
@@ -1248,6 +1506,11 @@ class _CalendarReviewSheetState extends State<_CalendarReviewSheet> {
       if (!mounted) return;
       if (result.errors.isNotEmpty) {
         setState(() {
+          _drafts.removeWhere(
+            (draft) =>
+                draft.task.id != null &&
+                result.succeededTaskIds.contains(draft.task.id),
+          );
           _isPublishing = false;
           _errorMessage = result.errors.join('\n');
         });
@@ -1294,10 +1557,18 @@ class _CalendarReviewSheetState extends State<_CalendarReviewSheet> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              'Review Google Calendar publish',
+              'Review Google Calendar sync',
               style: Theme.of(context).textTheme.titleLarge,
             ),
             const SizedBox(height: 4),
+            Text(
+              widget.pullSummary != null
+                  ? '${_formatShortDate(widget.date)} · ${widget.pullSummary!}'
+                  : 'For ${_formatShortDate(widget.date)}',
+              style: Theme.of(context).textTheme.bodySmall
+                  ?.copyWith(color: colors.primary),
+            ),
+            const SizedBox(height: 2),
             Text(
               'Breaks are excluded and location is left blank.',
               style: Theme.of(context).textTheme.bodySmall
@@ -1393,19 +1664,30 @@ class _CalendarReviewSheetState extends State<_CalendarReviewSheet> {
               Text(_errorMessage!, style: TextStyle(color: colors.error)),
             ],
             const SizedBox(height: 16),
-            SizedBox(
-              width: double.infinity,
-              child: FilledButton(
-                key: const Key('calendar-confirm-publish'),
-                onPressed: _isPublishing || selectedCount == 0
-                    ? null
-                    : _publish,
-                child: Text(
-                  _isPublishing
-                      ? 'Publishing...'
-                      : 'Publish $selectedCount ${selectedCount == 1 ? 'event' : 'events'}',
+            Row(
+              children: [
+                OutlinedButton(
+                  key: const Key('calendar-skip-push'),
+                  onPressed: _isPublishing
+                      ? null
+                      : () => Navigator.of(context).pop(),
+                  child: const Text('Skip push'),
                 ),
-              ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: FilledButton(
+                    key: const Key('calendar-confirm-publish'),
+                    onPressed: _isPublishing || selectedCount == 0
+                        ? null
+                        : _publish,
+                    child: Text(
+                      _isPublishing
+                          ? 'Publishing...'
+                          : 'Publish $selectedCount ${selectedCount == 1 ? 'event' : 'events'}',
+                    ),
+                  ),
+                ),
+              ],
             ),
           ],
         ),
@@ -1820,7 +2102,7 @@ class _BatchPlanSheetState extends State<_BatchPlanSheet> {
                           ? '${formatMinutes24h(task.startMinutes ?? 0)} · '
                           : '';
                       final meta =
-                          '${_formatShortDate(task.date)} · $timePart${task.durationMinutes}m · ${_formatCalendarLabel(task.calendar)}';
+                          '${_formatShortDate(task.date)} · $timePart${task.durationMinutes}m';
                       return Container(
                         padding: const EdgeInsets.symmetric(
                           horizontal: 8,
@@ -1860,6 +2142,60 @@ class _BatchPlanSheetState extends State<_BatchPlanSheet> {
                                     style: Theme.of(context)
                                         .textTheme
                                         .bodySmall,
+                                  ),
+                                  const SizedBox(height: 4),
+                                  PopupMenuButton<TaskCalendar>(
+                                    key: Key('batch-draft-calendar-$index'),
+                                    tooltip: 'Change calendar',
+                                    initialValue: task.calendar,
+                                    onSelected: (calendar) {
+                                      setState(() {
+                                        _drafts[index] = (
+                                          task: task.copyWith(
+                                            calendar: calendar,
+                                          ),
+                                          selected: item.selected,
+                                        );
+                                      });
+                                    },
+                                    itemBuilder: (_) => [
+                                      for (final calendar
+                                          in TaskCalendar.values)
+                                        PopupMenuItem(
+                                          value: calendar,
+                                          child: Text(
+                                            _formatCalendarLabel(calendar),
+                                          ),
+                                        ),
+                                    ],
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 8,
+                                        vertical: 3,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        border: Border.all(
+                                          color: colors.outlineVariant,
+                                        ),
+                                        borderRadius: BorderRadius.circular(8),
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Text(
+                                            _formatCalendarLabel(task.calendar),
+                                            style: Theme.of(context)
+                                                .textTheme
+                                                .labelSmall,
+                                          ),
+                                          const SizedBox(width: 2),
+                                          const Icon(
+                                            Icons.arrow_drop_down,
+                                            size: 16,
+                                          ),
+                                        ],
+                                      ),
+                                    ),
                                   ),
                                 ],
                               ),
@@ -2083,6 +2419,7 @@ class _AddTaskSheetState extends State<_AddTaskSheet> {
     if (picked == null || !mounted) return;
     setState(() {
       _startTime = picked;
+      _kind = TaskKind.fixedClass;
     });
   }
 
@@ -2115,6 +2452,9 @@ class _AddTaskSheetState extends State<_AddTaskSheet> {
         id: widget.initialTask?.id,
         isDone: widget.initialTask?.isDone ?? false,
         calendar: _calendar,
+        googleEventId: widget.initialTask?.googleEventId,
+        googleCalendarId: widget.initialTask?.googleCalendarId,
+        updatedAt: widget.initialTask?.updatedAt,
       ),
     );
   }
@@ -2179,21 +2519,21 @@ class _AddTaskSheetState extends State<_AddTaskSheet> {
                       label: Text(_formatShortDate(_date)),
                     ),
                   ),
-                  if (_kind == TaskKind.fixedClass) ...[
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: OutlinedButton.icon(
-                        key: const Key('task-start-time-button'),
-                        onPressed: _pickStartTime,
-                        icon: const Icon(Icons.schedule_outlined, size: 18),
-                        label: Text(
-                          formatMinutes24h(
-                            _startTime.hour * 60 + _startTime.minute,
-                          ),
-                        ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      key: const Key('task-start-time-button'),
+                      onPressed: _pickStartTime,
+                      icon: const Icon(Icons.schedule_outlined, size: 18),
+                      label: Text(
+                        _kind == TaskKind.fixedClass
+                            ? formatMinutes24h(
+                                _startTime.hour * 60 + _startTime.minute,
+                              )
+                            : 'Set time',
                       ),
                     ),
-                  ],
+                  ),
                 ],
               ),
               const SizedBox(height: 16),

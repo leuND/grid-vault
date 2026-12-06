@@ -1,8 +1,12 @@
 import 'package:flutter/services.dart';
 
 String formatRupiah(int amount) {
-  final digits = amount.toString();
+  final negative = amount < 0;
+  final digits = negative ? amount.toString().substring(1) : amount.toString();
   final formatted = StringBuffer();
+  if (negative) {
+    formatted.write('-');
+  }
   for (var index = 0; index < digits.length; index++) {
     if (index > 0 && (digits.length - index) % 3 == 0) {
       formatted.write('.');
@@ -68,6 +72,7 @@ class RupiahInputFormatter extends TextInputFormatter {
       formattedCursor++;
     }
     if (digitsBeforeCursor > 0 &&
+        newValue.text.length >= oldValue.text.length &&
         formattedCursor < formatted.length &&
         formatted[formattedCursor] == '.') {
       formattedCursor++;

@@ -57,6 +57,10 @@ void main() {
       tester.widget<Text>(find.byKey(const Key('commitments-total'))).data,
       '250.000',
     );
+    await _ensureVisible(
+      tester,
+      find.byKey(const Key('money-left-this-cycle')),
+    );
     expect(
       tester.widget<Text>(find.byKey(const Key('money-left-this-cycle'))).data,
       '750.000',
@@ -726,6 +730,291 @@ void main() {
       LabBenchColors.cardSurface,
     );
   });
+
+  testWidgets(
+    'starts a new cycle with leftover rollover without extra pockets card',
+    (tester) async {
+      final store = _MemoryCycleStore(
+        cycle: CycleData(
+          funds: 1000000,
+          defaultFunds: 1650000,
+          commitments: const [Commitment(category: 'Laundry', amount: 40000)],
+          budgetCategories: const [
+            BudgetCategory(id: 1, category: 'Food', amount: 500000),
+          ],
+          expenses: [
+            DailyExpense(
+              id: 1,
+              categoryId: 1,
+              amount: 100000,
+              spentOn: DateTime(2026, 12, 6),
+            ),
+          ],
+        ),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: VaultPage(store: store, clock: () => DateTime(2026, 12, 6)),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('vault-pocket-guide')), findsNothing);
+
+      await _ensureAndTap(
+        tester,
+        find.byKey(const Key('vault-new-cycle-button')),
+      );
+      expect(find.byKey(const Key('confirm-new-cycle')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('new-cycle-carry-over')));
+      await tester.pumpAndSettle();
+      expect(find.text('2.510.000'), findsOneWidget); // 1.650.000 + 860.000
+
+      await tester.tap(find.byKey(const Key('confirm-new-cycle')));
+      await tester.pumpAndSettle();
+
+      // Commitments remain (40.000), expenses cleared => 2.510.000 - 40.000 = 2.470.000.
+      expect(
+        tester
+            .widget<Text>(find.byKey(const Key('money-left-this-cycle')))
+            .data,
+        '2.470.000',
+      );
+      expect((await store.load()).expenses, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'CycleSettingsPage separates Cycle 1 Jago pockets and per-cycle commitments',
+    (tester) async {
+      final store = _MemoryCycleStore(
+        cycle: const CycleData(funds: 1650000, defaultFunds: 1650000),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: CycleSettingsPage(
+            store: store,
+            initialFunds: 1650000,
+            initialDefaultFunds: 1650000,
+            activeCycleNumber: 1,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Fixed commitment 0: Claude pinned to Cycle 1.
+      await _ensureAndTap(tester, find.text('Add fixed commitment'));
+      await _ensureAndEnterText(
+        tester,
+        find.byKey(const Key('commitment-category-0')),
+        'Claude',
+      );
+      await _ensureAndEnterText(
+        tester,
+        find.byKey(const Key('commitment-amount-0')),
+        '117000',
+      );
+      await _ensureAndTap(
+        tester,
+        find.byKey(const Key('commitment-cycle-0-cycle1')),
+      );
+
+      // Fixed commitment 1: Laundry moved to Cycle 2.
+      await _ensureAndTap(tester, find.text('Add fixed commitment'));
+      await _ensureAndEnterText(
+        tester,
+        find.byKey(const Key('commitment-category-1')),
+        'Laundry',
+      );
+      await _ensureAndEnterText(
+        tester,
+        find.byKey(const Key('commitment-amount-1')),
+        '40000',
+      );
+      await _ensureAndTap(
+        tester,
+        find.byKey(const Key('commitment-cycle-1-cycle2')),
+      );
+
+      // Separate Jago pockets (Cycle 1) section: Monthly saving + Emergency fund.
+      expect(find.text('Jago pockets (Cycle 1)'), findsOneWidget);
+      await _ensureAndTap(tester, find.byKey(const Key('add-jago-pocket')));
+      await _ensureAndEnterText(
+        tester,
+        find.byKey(const Key('jago-pocket-category-0')),
+        'Monthly saving',
+      );
+      await _ensureAndEnterText(
+        tester,
+        find.byKey(const Key('jago-pocket-amount-0')),
+        '50000',
+      );
+
+      await _ensureAndTap(tester, find.byKey(const Key('add-jago-pocket')));
+      await _ensureAndEnterText(
+        tester,
+        find.byKey(const Key('jago-pocket-category-1')),
+        'Emergency fund',
+      );
+      await _ensureAndEnterText(
+        tester,
+        find.byKey(const Key('jago-pocket-amount-1')),
+        '100000',
+      );
+
+      // Cycle 1 reserves Claude (117k) + Jago (150k) = 267k -> 1.383.000 available.
+      await _ensureVisible(tester, find.byKey(const Key('available-to-plan')));
+      expect(
+        tester.widget<Text>(find.byKey(const Key('available-to-plan'))).data,
+        '1.383.000',
+      );
+
+      await _ensureAndTap(tester, find.text('Save cycle'));
+
+      // Verify VaultPage in Cycle 1 (Dec 6): reserves 267.000 (Includes 150.000 Jago).
+      await tester.pumpWidget(
+        MaterialApp(
+          key: UniqueKey(),
+          home: Scaffold(
+            body: VaultPage(store: store, clock: () => DateTime(2026, 12, 6)),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<Text>(find.byKey(const Key('commitments-total'))).data,
+        '267.000',
+      );
+      expect(find.text('Includes 150.000 Jago'), findsOneWidget);
+      expect(
+        tester
+            .widget<Text>(find.byKey(const Key('money-left-this-cycle')))
+            .data,
+        '1.383.000',
+      );
+
+      // Verify VaultPage in Cycle 2 (Dec 20): reserves only Laundry (40.000), skips Cycle 1 Claude & Jago pockets.
+      await tester.pumpWidget(
+        MaterialApp(
+          key: UniqueKey(),
+          home: Scaffold(
+            body: VaultPage(
+              key: UniqueKey(),
+              store: store,
+              clock: () => DateTime(2026, 12, 20),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<Text>(find.byKey(const Key('commitments-total'))).data,
+        '40.000',
+      );
+      expect(find.text('Includes 150.000 Jago'), findsNothing);
+      expect(
+        tester
+            .widget<Text>(find.byKey(const Key('money-left-this-cycle')))
+            .data,
+        '1.610.000',
+      );
+    },
+  );
+
+  testWidgets(
+    'VaultPage unsaved blank budget draft does not break Set up this cycle',
+    (tester) async {
+      final store = _MemoryCycleStore();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: VaultPage(store: store)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await _ensureAndTap(tester, find.text('Adjust budgets'));
+      await _ensureAndTap(tester, find.text('Add budget category'));
+      expect(find.byKey(const Key('budget-category-0')), findsOneWidget);
+
+      await _ensureAndTap(tester, find.byKey(const Key('open-cycle-setup')));
+      await _ensureAndEnterText(
+        tester,
+        find.byKey(const Key('cycle-funds')),
+        '1000000',
+      );
+      await _ensureAndTap(tester, find.text('Save cycle'));
+
+      final persisted = await store.load();
+      expect(persisted.funds, 1000000);
+      expect(persisted.budgetCategories, isEmpty);
+      expect(find.text('Saved on this device.'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'CycleDatesSettingsPage saves cleanly in Cycle 2 despite Cycle 1 Jago pockets',
+    (tester) async {
+      const initialCycle = CycleData(
+        funds: 200000,
+        defaultFunds: 1650000,
+        cycle2PayoutDay: 14,
+        h1RuleEnabled: true,
+        commitments: [
+          Commitment(
+            category: 'Claude',
+            amount: 117000,
+            kind: CommitmentKind.fixedCommitment,
+            cycle: CommitmentCycle.cycle1,
+          ),
+          Commitment(
+            category: 'Emergency fund',
+            amount: 150000,
+            kind: CommitmentKind.jagoPocket,
+            cycle: CommitmentCycle.cycle1,
+          ),
+          Commitment(
+            category: 'Laundry',
+            amount: 40000,
+            kind: CommitmentKind.fixedCommitment,
+            cycle: CommitmentCycle.cycle2,
+          ),
+        ],
+      );
+      final store = _MemoryCycleStore(cycle: initialCycle);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: CycleDatesSettingsPage(
+            store: store,
+            initialCycle: initialCycle,
+            clock: () => DateTime(2026, 12, 20),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('h1-rule-switch')));
+      await tester.pumpAndSettle();
+      await _ensureAndEnterText(
+        tester,
+        find.byKey(const Key('cycle2-payout-day')),
+        '16',
+      );
+      await _ensureAndTap(tester, find.byKey(const Key('save-cycle-rules')));
+
+      final persisted = await store.load();
+      expect(persisted.cycle2PayoutDay, 16);
+      expect(persisted.h1RuleEnabled, isFalse);
+      expect(persisted.funds, 200000);
+      expect(persisted.commitments, hasLength(3));
+    },
+  );
 }
 
 class _VaultWithSettingsHarness extends StatefulWidget {
@@ -781,7 +1070,7 @@ class _MemoryCycleStore extends CycleStore {
   Future<CycleData> load() async => _cycle ?? const CycleData();
 
   @override
-  Future<CycleData> save(CycleData cycle) async {
+  Future<CycleData> save(CycleData cycle, {int activeCycleNumber = 1}) async {
     final funds = cycle.funds;
     if (funds == null || funds < 0) {
       throw ArgumentError.value(funds, 'funds', 'Must be non-negative.');
@@ -793,9 +1082,9 @@ class _MemoryCycleStore extends CycleStore {
         'Must be non-negative.',
       );
     }
-    final reserved = cycle.commitments.fold<int>(
-      0,
-      (sum, entry) => sum + entry.amount,
+    final reserved = reservedTotalForCycle(
+      cycle.commitments,
+      cycleNumber: activeCycleNumber,
     );
     if (reserved > funds) {
       throw ArgumentError('Commitments cannot exceed cycle funds.');
@@ -805,6 +1094,15 @@ class _MemoryCycleStore extends CycleStore {
         .fold<int>(0, (sum, entry) => sum + entry.amount);
     if (adjustableTotal > funds - reserved) {
       throw ArgumentError('Category budgets cannot exceed available funds.');
+    }
+    final categoryNames = <String>{};
+    for (final category in cycle.budgetCategories) {
+      final name = category.category.trim();
+      if (name.isEmpty || !categoryNames.add(name.toLowerCase())) {
+        throw ArgumentError(
+          'Budget category names must be unique and non-empty.',
+        );
+      }
     }
     final existingExpenses = _cycle?.expenses ?? const <DailyExpense>[];
     final totalSpent = existingExpenses.fold<int>(
@@ -859,18 +1157,48 @@ class _MemoryCycleStore extends CycleStore {
   }
 
   @override
+  Future<CycleData> saveCycleRules({
+    required int cycle2PayoutDay,
+    required bool h1RuleEnabled,
+  }) async {
+    if (cycle2PayoutDay < 2 || cycle2PayoutDay > 27) {
+      throw ArgumentError.value(
+        cycle2PayoutDay,
+        'cycle2PayoutDay',
+        'Must be between 2 and 27.',
+      );
+    }
+    final current = _cycle;
+    if (current == null || current.funds == null) {
+      throw StateError('Cycle has not been set up.');
+    }
+    final saved = CycleData(
+      funds: current.funds,
+      defaultFunds: current.defaultFunds,
+      cycle2PayoutDay: cycle2PayoutDay,
+      h1RuleEnabled: h1RuleEnabled,
+      commitments: current.commitments,
+      budgetCategories: current.budgetCategories,
+      expenses: current.expenses,
+    );
+    _cycle = saved;
+    return saved;
+  }
+
+  @override
   Future<DailyExpense> recordExpense({
     required int categoryId,
     required int amount,
     required DateTime spentOn,
+    int activeCycleNumber = 1,
   }) async {
     final current = _cycle;
     if (current == null || current.funds == null) {
       throw StateError('Cycle has not been set up.');
     }
-    final reserved = current.commitments.fold<int>(
-      0,
-      (sum, entry) => sum + entry.amount,
+    final reserved = reservedTotalForCycle(
+      current.commitments,
+      cycleNumber: activeCycleNumber,
     );
     final totalSpent = current.expenses.fold<int>(
       0,
@@ -938,6 +1266,51 @@ class _MemoryCycleStore extends CycleStore {
           .toList(),
     );
   }
+
+  @override
+  Future<CycleData> startNewCycle({
+    required int newFunds,
+    int activeCycleNumber = 1,
+  }) async {
+    final current = _cycle;
+    if (current == null || current.funds == null) {
+      throw StateError('Cycle has not been set up.');
+    }
+    final reserved = reservedTotalForCycle(
+      current.commitments,
+      cycleNumber: activeCycleNumber,
+    );
+    if (reserved > newFunds) {
+      throw ArgumentError(
+        'New cycle funds must cover existing fixed commitments.',
+      );
+    }
+    final adjustableTotal = current.budgetCategories
+        .where((c) => c.kind == BudgetCategoryKind.adjustable)
+        .fold<int>(0, (sum, c) => sum + c.amount);
+    final categories = adjustableTotal > newFunds - reserved
+        ? current.budgetCategories
+              .map(
+                (c) => BudgetCategory(
+                  id: c.id,
+                  category: c.category,
+                  amount: 0,
+                  kind: c.kind,
+                ),
+              )
+              .toList()
+        : current.budgetCategories;
+    _cycle = CycleData(
+      funds: newFunds,
+      defaultFunds: current.defaultFunds,
+      cycle2PayoutDay: current.cycle2PayoutDay,
+      h1RuleEnabled: current.h1RuleEnabled,
+      commitments: current.commitments,
+      budgetCategories: categories,
+      expenses: const [],
+    );
+    return _cycle!;
+  }
 }
 
 class _MemoryTaskStore extends TaskStore {
@@ -959,12 +1332,13 @@ class _MemoryTaskStore extends TaskStore {
 }
 
 Future<void> _ensureVisible(WidgetTester tester, Finder finder) async {
+  final scrollable = find.byType(Scrollable).first;
   if (finder.evaluate().isEmpty) {
-    await tester.scrollUntilVisible(
-      finder,
-      300,
-      scrollable: find.byType(Scrollable).first,
-    );
+    try {
+      await tester.scrollUntilVisible(finder, 300, scrollable: scrollable);
+    } on StateError {
+      await tester.scrollUntilVisible(finder, -300, scrollable: scrollable);
+    }
   }
   await tester.ensureVisible(finder);
   await tester.pumpAndSettle();

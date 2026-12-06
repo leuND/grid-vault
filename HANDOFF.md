@@ -20,18 +20,19 @@
 
 - IDR whole-integer entry with Indonesian dot grouping (`lib/money.dart`).
 - Semi-monthly cycle dates & H-1 payout rule (`lib/cycle_dates.dart`): detects Cycle 1 / Cycle 2, treats payout day (`14th` or month-end) as H-1 (`1 dinner today`), and computes whole-Rupiah `Rp/day` (`dailyAllowanceRupiah`) shown in the hero card alongside cycle status.
-- `Set up this cycle` lives in `CycleSettingsPage` (`lib/settings_page.dart`), with editable **Default starting cycle funds**, **Use default for new cycle**, **Money available this cycle**, and **Fixed commitments**. Once saved, the onboarding prompt card hides from `VaultPage`.
-- SQLite schema v4 (`lib/cycle_store.dart`) adds `default_funds`, `cycle2_payout_day`, and `h1_rule_enabled` on `cycle`, `kind` (`adjustable` vs `normal`) on `budget_categories`, and `deleteExpense(id)`.
+- `Set up this cycle` lives in `CycleSettingsPage` (`lib/settings_page.dart`), with editable **Default starting cycle funds**, **Use default for new cycle**, **Money available this cycle**, **Fixed commitments** (per-commitment `Every cycle` / `Cycle 1` / `Cycle 2` chips), and a separate **Jago pockets (Cycle 1)** section (monthly savings & emergency set-asides deducted only when Cycle 1 is active). Once saved, the onboarding prompt card hides from `VaultPage`.
+- SQLite schema v5 (`lib/cycle_store.dart`) adds `default_funds`, `cycle2_payout_day`, and `h1_rule_enabled` on `cycle`, `kind` (`fixedCommitment` vs `jagoPocket`) and `cycle_scope` (`everyCycle`, `cycle1`, `cycle2`) on `commitments`, `kind` (`adjustable` vs `normal`) on `budget_categories`, `saveCycleRules(...)`, and `deleteExpense(id)`.
 - **Log spending** fixes: category dropdown stays enabled whenever saved categories exist (even after unsaved slider edits), and each logged expense row has a delete button (`deleteExpense`) that restores remaining balance.
 - **Adjust budgets** fixes: **Adjustable** (capped, independent slider + synced `Budget amount` `TextField`) vs **Normal** (no per-category cap, spends from remaining cycle money), plus a dedicated **Save budgets** button.
-- Automatic cycle rollover and Bank Jago Pocket / rebalancing guidance are not implemented yet.
+- **Cycle rollover:** **New cycle** sheet (`_NewCycleSheet` via `CycleStore.startNewCycle`) resets daily spending with an optional leftover rollover while keeping rules, commitments, and categories.
 
-**Grid — Task entry, visibility, week navigation, day timeboxing planner & Google Calendar sync**
+**Grid — Task entry, week navigation, day timeboxing planner, batch parser & unified Google Calendar sync**
 
-- `TaskStore` (`lib/task_store.dart`, `grid_tasks.db` v4) persists `GridTask` items (`fixedClass` or `flexibleTask`, `TaskCalendar` tag, plus `googleEventId`/`googleCalendarId` sync links) and `PlannerSettings`, with `add`, `update`, `setDone`, `delete`, and `setCalendarSyncLink`.
-- `buildDayPlan` (`lib/day_planner.dart`) deterministically locks fixed classes, fits flexible tasks into earliest open gaps with short transition breaks, and supports `allowPastMidnight` (`(+1d)` after 00:00) or `unscheduled` overflow.
-- `lib/calendar_sync.dart` maps `TaskCalendar` strictly to the 4 allowed calendars (`Main Schedule`, `College | Main`, `College | Sides`, `Research`), builds event drafts excluding breaks and never setting `location`, fetches & deduplicates remote events (`fetchEventsForRange`, `filterExternalCalendarEvents`, `externalBlocksForDate`), and handles Google Calendar v3 REST `PATCH`/`POST`/`DELETE` (`upsertEvent`, `updateExternalEvent`, `deleteEvent`).
-- `GridDashboard` (`lib/grid_dashboard.dart`) has a tappable `Add a task` card + tap-to-edit on any task row (`_AddTaskSheet` with `TaskCalendar` selector and duration presets), `Paste list` (`_BatchPlanSheet` backed by `lib/task_parser.dart`), **Upcoming** task list, prev/next week arrows + task dots (including pulled external events) + inline editable external events under **Calendar** + non-today schedule link, manual `Sync` button, live `Today` preview (local + external events), synced-task delete confirmation (`Local only` vs `Delete both`), `_ExternalEventSheet` to edit/move/delete external calendar events, and `_FullDaySchedulePage` with explicit review & publish (`_CalendarReviewSheet`).
+- `TaskStore` (`lib/task_store.dart`, `grid_tasks.db` v5) persists `GridTask` items (`fixedClass` or `flexibleTask`, `TaskCalendar` tag, `googleEventId`/`googleCalendarId`, and UTC `updatedAt` preserved across `setDone`) and `PlannerSettings`, with `add`, `update`, `setDone`, `delete`, and `setCalendarSyncLink` (supporting unlinking).
+- `buildDayPlan` (`lib/day_planner.dart`) deterministically locks fixed classes and external busy blocks, fits flexible tasks into earliest open gaps with short transition breaks, and supports `allowPastMidnight` (`(+1d)` after 00:00) or `unscheduled` overflow.
+- `lib/task_parser.dart` parses pasted multi-line or `;`-separated lists offline (`for`/`selama` duration stripping, explicit clock times & fallback time-of-day phrases like `at the morning`/`afternoon`/`at night`/`tonight`/`late night`, EN/ID relative dates, and 5-tier `TaskCalendar` inference prioritizing Research/Sides/College Main over `fixedClass`).
+- `lib/calendar_sync.dart` maps `TaskCalendar` strictly to the 4 allowed calendars (`Main Schedule`, `College | Main`, `College | Sides`, `Research`), builds event drafts excluding breaks/matching remote events and never setting `location`, reads/parses Google Calendar `updated` timestamps, reconciles linked tasks with **newest-timestamp-wins** (`reconcileSyncedTasksWithRemote`, `pullAndReconcileCalendar`; remote-delete unlinks locally), and handles Google Calendar v3 REST `PATCH`/`POST`/`DELETE`.
+- `GridDashboard` (`lib/grid_dashboard.dart`) has `Add a task`, tap-to-edit (`_AddTaskSheet` preserves `googleEventId`/`googleCalendarId` & plotted `startMinutes`, and exposes `Set time` on flexible tasks to pin a start time), `Paste list` (`_BatchPlanSheet` with per-item calendar switcher), `Upcoming` tasks, prev/next week arrows + task dots, consistent **Calendar** event list (all timed Google Calendar events for the selected day; editing propagates to linked local tasks), unified **Sync** (`Key('grid-sync-calendar')` and `Key('schedule-sync-calendar')` pull & reconcile first and only open `_CalendarReviewSheet` when local unsynced/local-newer items exist), synced-task delete prompt (`Local only` vs `Delete both`), and `_FullDaySchedulePage`.
 - Live Google sign-in & Calendar sync on Android works with the user's Testing-mode Android OAuth Client ID (`com.example.grid_vault` + debug SHA-1).
 
 ## Important files
@@ -48,15 +49,15 @@
 
 Most recent results:
 
-- `flutter test`: passed, 69 tests (`cycle_dates_test.dart`, `calendar_sync_test.dart`, `day_planner_test.dart`, `cycle_store_test.dart`, `money_test.dart`, `task_store_test.dart`, `task_parser_test.dart`, `grid_dashboard_test.dart`, `widget_test.dart`)
+- `flutter test`: passed, 98 tests (`calendar_sync_test.dart`, `cycle_dates_test.dart`, `cycle_store_test.dart`, `day_planner_test.dart`, `grid_dashboard_test.dart`, `money_test.dart`, `task_parser_test.dart`, `task_store_test.dart`, `widget_test.dart`)
 - `flutter analyze`: `No issues found!`
 - `dart format --set-exit-if-changed lib test`: clean (`Formatted 21 files (0 changed)`)
 
 ## Product decisions and next work
 
-- Calendar changes require explicit publish/review. Use only the 4 calendars in `docs/PROMPTS.md` (`Main Schedule`, `College | Main`, `College | Sides`, `Research`). Do not write events automatically or set a `location` unless requested.
+- **Calendar sync conflict rule:** **Newest `updatedAt` timestamp wins** (`reconcileSyncedTasksWithRemote`). Checking a task done (`setDone`) does not bump `updatedAt`; deleting an event remotely unlinks `googleEventId` locally rather than silently deleting the local task. Calendar writes still require explicit review/publish via `_CalendarReviewSheet`, target only the 4 calendars in `docs/PROMPTS.md` (`Main Schedule`, `College | Main`, `College | Sides`, `Research`), and never populate `location` unless requested.
 - Grid durations are user-entered and editable in `_AddTaskSheet` (no unprompted estimator).
-- Next work: install & verify on phone, optionally add Option C Step 2 (**Smart Plan with Gemini** + Settings API key) for messy sentence breakdown, then move to **Vault cycle rollover & Bank Jago pocket rebalancing guidance** or **Settings-editable duration presets**.
+- Next work: install & test on phone (Vault rollover + unified Sync + parser fixes), then optionally add Option C Step 2 (**Smart Plan with Gemini** + Settings API key) or **Settings-editable duration presets**.
 
 ## Suggested skills
 

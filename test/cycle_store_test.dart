@@ -455,4 +455,253 @@ void main() {
       await directory.delete(recursive: true);
     }
   });
+
+  test('startNewCycle clears expenses, preserves rules & commitments, and resets budgets only when needed', () async {
+    final directory = await Directory.systemTemp.createTemp(
+      'grid-vault-rollover-',
+    );
+    final store = CycleStore(databasePath: join(directory.path, 'cycle.db'));
+    try {
+      final saved = await store.save(
+        const CycleData(
+          funds: 1650000,
+          defaultFunds: 1650000,
+          cycle2PayoutDay: 15,
+          h1RuleEnabled: false,
+          commitments: [Commitment(category: 'Claude', amount: 117000)],
+          budgetCategories: [
+            BudgetCategory(category: 'Food', amount: 900000),
+            BudgetCategory(
+              category: 'Gojek',
+              amount: 0,
+              kind: BudgetCategoryKind.normal,
+            ),
+          ],
+        ),
+      );
+      await store.recordExpense(
+        categoryId: saved.budgetCategories.first.id!,
+        amount: 200000,
+        spentOn: DateTime(2026, 12, 6),
+      );
+
+      // Same/enough funds keeps existing adjustable budgets intact while clearing expenses.
+      final rolled = await store.startNewCycle(newFunds: 1650000);
+      expect(rolled.funds, 1650000);
+      expect(rolled.defaultFunds, 1650000);
+      expect(rolled.cycle2PayoutDay, 15);
+      expect(rolled.h1RuleEnabled, isFalse);
+      expect(rolled.commitments, hasLength(1));
+      expect(rolled.expenses, isEmpty);
+      expect(rolled.budgetCategories[0].amount, 900000);
+
+      // Lower new funds (still >= commitments) resets adjustable budgets to 0 cleanly.
+      final shrunk = await store.startNewCycle(newFunds: 500000);
+      expect(shrunk.funds, 500000);
+      expect(shrunk.budgetCategories[0].amount, 0);
+
+      // Below commitments is rejected.
+      await expectLater(
+        store.startNewCycle(newFunds: 100000),
+        throwsArgumentError,
+      );
+    } finally {
+      await store.close();
+      await directory.delete(recursive: true);
+    }
+  });
+
+  test('migrates v4 database to v5 and applies per-cycle commitments and Jago pockets', () async {
+    final directory = await Directory.systemTemp.createTemp(
+      'grid-vault-v4-v5-',
+    );
+    final databasePath = join(directory.path, 'cycle.db');
+
+    try {
+      final v4Db = await openDatabase(
+        databasePath,
+        version: 4,
+        onCreate: (db, version) async {
+          await db.execute(
+            'CREATE TABLE cycle ('
+            'id INTEGER PRIMARY KEY, funds INTEGER NOT NULL, '
+            'default_funds INTEGER, '
+            'cycle2_payout_day INTEGER NOT NULL DEFAULT 14, '
+            'h1_rule_enabled INTEGER NOT NULL DEFAULT 1)',
+          );
+          await db.execute(
+            'CREATE TABLE commitments ('
+            'id INTEGER PRIMARY KEY AUTOINCREMENT, category TEXT NOT NULL, '
+            'amount INTEGER NOT NULL, position INTEGER NOT NULL)',
+          );
+          await db.execute(
+            'CREATE TABLE budget_categories ('
+            'id INTEGER PRIMARY KEY AUTOINCREMENT, category TEXT NOT NULL, '
+            "amount INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'adjustable', "
+            'position INTEGER NOT NULL)',
+          );
+          await db.execute(
+            'CREATE TABLE daily_expenses ('
+            'id INTEGER PRIMARY KEY AUTOINCREMENT, category_id INTEGER NOT NULL, '
+            'amount INTEGER NOT NULL, spent_on TEXT NOT NULL)',
+          );
+        },
+      );
+      await v4Db.insert('cycle', {'id': 1, 'funds': 1650000});
+      await v4Db.insert('commitments', {
+        'category': 'Water',
+        'amount': 22000,
+        'position': 0,
+      });
+      await v4Db.close();
+
+      final store = CycleStore(databasePath: databasePath);
+      final migrated = await store.load();
+      expect(migrated.commitments, hasLength(1));
+      expect(migrated.commitments.single.kind, CommitmentKind.fixedCommitment);
+      expect(migrated.commitments.single.cycle, CommitmentCycle.everyCycle);
+
+      final saved = await store.save(
+        const CycleData(
+          funds: 500000,
+          commitments: [
+            Commitment(
+              category: 'Claude',
+              amount: 117000,
+              kind: CommitmentKind.fixedCommitment,
+              cycle: CommitmentCycle.cycle1,
+            ),
+            Commitment(
+              category: 'Laundry',
+              amount: 40000,
+              kind: CommitmentKind.fixedCommitment,
+              cycle: CommitmentCycle.cycle2,
+            ),
+            Commitment(
+              category: 'Monthly saving',
+              amount: 50000,
+              kind: CommitmentKind.jagoPocket,
+              cycle: CommitmentCycle.cycle1,
+            ),
+            Commitment(
+              category: 'Emergency fund',
+              amount: 100000,
+              kind: CommitmentKind.jagoPocket,
+              cycle: CommitmentCycle.cycle1,
+            ),
+          ],
+          budgetCategories: [
+            BudgetCategory(
+              category: 'Food',
+              amount: 0,
+              kind: BudgetCategoryKind.normal,
+            ),
+          ],
+        ),
+        activeCycleNumber: 1,
+      );
+      expect(reservedTotalForCycle(saved.commitments, cycleNumber: 1), 267000);
+      expect(reservedTotalForCycle(saved.commitments, cycleNumber: 2), 40000);
+
+      // On Cycle 1 (267k reserved), spending 250k out of 500k fails (only 233k left).
+      await expectLater(
+        store.recordExpense(
+          categoryId: saved.budgetCategories.single.id!,
+          amount: 250000,
+          spentOn: DateTime(2026, 12, 6),
+          activeCycleNumber: 1,
+        ),
+        throwsArgumentError,
+      );
+
+      // On Cycle 2 (only 40k reserved), spending 250k succeeds (460k left).
+      await store.recordExpense(
+        categoryId: saved.budgetCategories.single.id!,
+        amount: 250000,
+        spentOn: DateTime(2026, 12, 20),
+        activeCycleNumber: 2,
+      );
+
+      // Rollover on Cycle 2 only requires covering Cycle 2 commitments (40k).
+      final rolled = await store.startNewCycle(
+        newFunds: 100000,
+        activeCycleNumber: 2,
+      );
+      expect(rolled.funds, 100000);
+      expect(rolled.commitments, hasLength(4));
+      await store.close();
+    } finally {
+      await directory.delete(recursive: true);
+    }
+  });
+
+  test('saveCycleRules updates payout day and H-1 rule in Cycle 2 without tripping on Cycle 1 commitments', () async {
+    final directory = await Directory.systemTemp.createTemp(
+      'grid-vault-save-rules-',
+    );
+    final store = CycleStore(databasePath: join(directory.path, 'cycle.db'));
+    try {
+      await expectLater(
+        store.saveCycleRules(cycle2PayoutDay: 15, h1RuleEnabled: false),
+        throwsStateError,
+      );
+      await expectLater(
+        store.saveCycleRules(cycle2PayoutDay: 1, h1RuleEnabled: true),
+        throwsArgumentError,
+      );
+      await expectLater(
+        store.saveCycleRules(cycle2PayoutDay: 28, h1RuleEnabled: true),
+        throwsArgumentError,
+      );
+
+      await store.save(
+        const CycleData(
+          funds: 200000,
+          defaultFunds: 1650000,
+          commitments: [
+            Commitment(
+              category: 'Claude',
+              amount: 117000,
+              kind: CommitmentKind.fixedCommitment,
+              cycle: CommitmentCycle.cycle1,
+            ),
+            Commitment(
+              category: 'Emergency fund',
+              amount: 150000,
+              kind: CommitmentKind.jagoPocket,
+              cycle: CommitmentCycle.cycle1,
+            ),
+            Commitment(
+              category: 'Laundry',
+              amount: 40000,
+              kind: CommitmentKind.fixedCommitment,
+              cycle: CommitmentCycle.cycle2,
+            ),
+          ],
+          budgetCategories: [
+            BudgetCategory(
+              category: 'Food',
+              amount: 0,
+              kind: BudgetCategoryKind.normal,
+            ),
+          ],
+        ),
+        activeCycleNumber: 2,
+      );
+
+      final updated = await store.saveCycleRules(
+        cycle2PayoutDay: 16,
+        h1RuleEnabled: false,
+      );
+      expect(updated.cycle2PayoutDay, 16);
+      expect(updated.h1RuleEnabled, isFalse);
+      expect(updated.funds, 200000);
+      expect(updated.defaultFunds, 1650000);
+      expect(updated.commitments, hasLength(3));
+      expect(updated.budgetCategories, hasLength(1));
+    } finally {
+      await store.close();
+      await directory.delete(recursive: true);
+    }
+  });
 }
