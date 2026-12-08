@@ -71,6 +71,20 @@ class DailyExpense {
   final DateTime spentOn;
 }
 
+class CommitmentExpense {
+  const CommitmentExpense({
+    required this.id,
+    required this.commitmentCategory,
+    required this.amount,
+    required this.spentOn,
+  });
+
+  final int id;
+  final String commitmentCategory;
+  final int amount;
+  final DateTime spentOn;
+}
+
 class CycleData {
   const CycleData({
     this.funds,
@@ -80,6 +94,7 @@ class CycleData {
     this.commitments = const [],
     this.budgetCategories = const [],
     this.expenses = const [],
+    this.commitmentExpenses = const [],
   });
 
   final int? funds;
@@ -89,6 +104,7 @@ class CycleData {
   final List<Commitment> commitments;
   final List<BudgetCategory> budgetCategories;
   final List<DailyExpense> expenses;
+  final List<CommitmentExpense> commitmentExpenses;
 }
 
 class CycleStore {
@@ -103,7 +119,7 @@ class CycleStore {
         databasePath ?? join(await getDatabasesPath(), 'grid_vault.db');
     _database = await openDatabase(
       path,
-      version: 6,
+      version: 7,
       onConfigure: (db) => db.execute('PRAGMA foreign_keys = ON'),
       onCreate: _createSchema,
       onUpgrade: _upgradeSchema,
@@ -145,6 +161,11 @@ class CycleStore {
       'id INTEGER PRIMARY KEY AUTOINCREMENT, '
       'category_id INTEGER NOT NULL, amount INTEGER NOT NULL, spent_on TEXT NOT NULL, '
       'FOREIGN KEY(category_id) REFERENCES budget_categories(id) ON DELETE RESTRICT)',
+    );
+    await db.execute(
+      'CREATE TABLE commitment_expenses ('
+      'id INTEGER PRIMARY KEY AUTOINCREMENT, '
+      'commitment_category TEXT NOT NULL, amount INTEGER NOT NULL, spent_on TEXT NOT NULL)',
     );
   }
 
@@ -237,6 +258,13 @@ class CycleStore {
         );
       }
     }
+    if (oldVersion < 7) {
+      await db.execute(
+        'CREATE TABLE IF NOT EXISTS commitment_expenses ('
+        'id INTEGER PRIMARY KEY AUTOINCREMENT, '
+        'commitment_category TEXT NOT NULL, amount INTEGER NOT NULL, spent_on TEXT NOT NULL)',
+      );
+    }
   }
 
   Future<CycleData> load() async {
@@ -249,6 +277,10 @@ class CycleStore {
     );
     final expenseRows = await db.query(
       'daily_expenses',
+      orderBy: 'spent_on DESC, id DESC',
+    );
+    final commitmentExpenseRows = await db.query(
+      'commitment_expenses',
       orderBy: 'spent_on DESC, id DESC',
     );
     return CycleData(
@@ -289,6 +321,16 @@ class CycleStore {
             (row) => DailyExpense(
               id: row['id'] as int,
               categoryId: row['category_id'] as int,
+              amount: row['amount'] as int,
+              spentOn: DateTime.parse(row['spent_on'] as String),
+            ),
+          )
+          .toList(),
+      commitmentExpenses: commitmentExpenseRows
+          .map(
+            (row) => CommitmentExpense(
+              id: row['id'] as int,
+              commitmentCategory: row['commitment_category'] as String,
               amount: row['amount'] as int,
               spentOn: DateTime.parse(row['spent_on'] as String),
             ),
@@ -559,6 +601,72 @@ class CycleStore {
     }
   }
 
+  Future<CommitmentExpense> recordCommitmentExpense({
+    required String commitmentCategory,
+    required int amount,
+    required DateTime spentOn,
+    int activeCycleNumber = 1,
+  }) async {
+    final name = commitmentCategory.trim();
+    if (name.isEmpty || amount <= 0) {
+      throw ArgumentError('Enter a valid commitment and positive amount.');
+    }
+    final db = await _db;
+    late int id;
+    await db.transaction((transaction) async {
+      final rows = await transaction.query(
+        'commitments',
+        columns: ['category', 'amount', 'cycle_scope', 'starts_next_cycle'],
+      );
+      final limit = _sum(
+        rows
+            .where(
+              (row) =>
+                  (row['category'] as String).trim().toLowerCase() ==
+                      name.toLowerCase() &&
+                  ((row['starts_next_cycle'] as int?) ?? 0) == 0 &&
+                  _appliesCycleScope(row['cycle_scope'], activeCycleNumber),
+            )
+            .map((row) => row['amount'] as int),
+      );
+      if (limit <= 0) {
+        throw StateError('Commitment is not active this cycle.');
+      }
+      final spentRows = await transaction.rawQuery(
+        'SELECT COALESCE(SUM(amount), 0) AS spent '
+        'FROM commitment_expenses WHERE lower(trim(commitment_category)) = ?',
+        [name.toLowerCase()],
+      );
+      final alreadySpent = spentRows.single['spent'] as int;
+      if (amount > limit - alreadySpent) {
+        throw ArgumentError('Expense exceeds the commitment amount remaining.');
+      }
+      id = await transaction.insert('commitment_expenses', {
+        'commitment_category': name,
+        'amount': amount,
+        'spent_on': spentOn.toIso8601String(),
+      });
+    });
+    return CommitmentExpense(
+      id: id,
+      commitmentCategory: name,
+      amount: amount,
+      spentOn: spentOn,
+    );
+  }
+
+  Future<void> deleteCommitmentExpense(int id) async {
+    final db = await _db;
+    final deleted = await db.delete(
+      'commitment_expenses',
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+    if (deleted == 0) {
+      throw StateError('Commitment expense no longer exists.');
+    }
+  }
+
   Future<CycleData> startNewCycle({
     required int newFunds,
     int activeCycleNumber = 1,
@@ -639,6 +747,7 @@ class CycleStore {
         whereArgs: [1],
       );
       await transaction.delete('daily_expenses');
+      await transaction.delete('commitment_expenses');
 
       final categoryRows = await transaction.query(
         'budget_categories',

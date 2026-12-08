@@ -1,19 +1,31 @@
 import 'dart:async';
 import 'dart:math';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'app_theme.dart';
 import 'cycle_dates.dart';
 import 'cycle_store.dart';
 import 'money.dart';
 import 'settings_page.dart';
+import 'stoic_widgets.dart';
 
 class VaultPage extends StatefulWidget {
-  const VaultPage({super.key, this.store, this.reloadToken = 0, this.clock});
+  const VaultPage({
+    super.key,
+    this.store,
+    this.reloadToken = 0,
+    this.clock,
+    this.showInlineLogSpending = true,
+    this.onOpenSettings,
+  });
 
   final CycleStore? store;
   final int reloadToken;
   final DateTime Function()? clock;
+  final bool showInlineLogSpending;
+  final VoidCallback? onOpenSettings;
 
   @override
   State<VaultPage> createState() => _VaultPageState();
@@ -32,8 +44,11 @@ class _VaultPageState extends State<VaultPage> {
   List<Commitment> _commitments = [];
   late List<_BudgetInput> _budgetCategories;
   List<DailyExpense> _expenses = [];
+  List<CommitmentExpense> _commitmentExpenses = [];
   int? _selectedBudgetCategoryId;
   _VaultMode _mode = _VaultMode.logSpending;
+  DateTime? _selectedSpendingDate;
+  int _spendingSlideDir = -1;
   bool _isLoading = true;
   bool _isSaving = false;
   bool _submitted = false;
@@ -80,6 +95,7 @@ class _VaultPageState extends State<VaultPage> {
         )
         .toList();
     _expenses = cycle.expenses;
+    _commitmentExpenses = cycle.commitmentExpenses;
     _selectedBudgetCategoryId = _validSelectedCategoryId();
   }
 
@@ -488,19 +504,101 @@ class _VaultPageState extends State<VaultPage> {
             : moneyLeftThisCycle != null &&
                   expenseAmount <= moneyLeftThisCycle);
 
-    return ListView(
-      padding: const EdgeInsets.all(16),
-      children: [
-        Row(
-          children: [
-            Icon(
-              Icons.account_balance_wallet,
-              color: Theme.of(context).colorScheme.primary,
+    final now = (widget.clock ?? DateTime.now)();
+    final today = DateTime(now.year, now.month, now.day);
+    final spentToday =
+        _expenses
+            .where(
+              (e) =>
+                  e.spentOn.year == today.year &&
+                  e.spentOn.month == today.month &&
+                  e.spentOn.day == today.day,
+            )
+            .fold<int>(0, (sum, e) => sum + e.amount) +
+        _commitmentExpenses
+            .where(
+              (e) =>
+                  e.spentOn.year == today.year &&
+                  e.spentOn.month == today.month &&
+                  e.spentOn.day == today.day,
+            )
+            .fold<int>(0, (sum, e) => sum + e.amount);
+    final remainingRatio =
+        (availableToPlan != null &&
+            availableToPlan > 0 &&
+            moneyLeftThisCycle != null)
+        ? (moneyLeftThisCycle / availableToPlan).clamp(0.0, 1.0)
+        : 0.0;
+    final colors = Theme.of(context).colorScheme;
+
+    return JoiPullSummaryShell(
+      handleKey: const Key('vault-summary-handle'),
+      pullHint: 'Pull for spending summary',
+      summary: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 6,
+                height: 6,
+                decoration: BoxDecoration(
+                  color: colors.primary,
+                  shape: BoxShape.circle,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                'Spending summary · Cycle ${cycleStatus.cycleNumber}',
+                style: Theme.of(
+                  context,
+                ).textTheme.bodySmall?.copyWith(color: colors.onSurfaceVariant),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            spentToday > 0
+                ? 'Spent ${formatRupiah(spentToday)} today, ${formatRupiah(recentSpending ?? 0)} this cycle.'
+                : 'No spending today yet · ${formatRupiah(recentSpending ?? 0)} this cycle.',
+            style: Theme.of(context).textTheme.titleMedium,
+          ),
+          const SizedBox(height: 8),
+          Text(
+            '${cycleStatus.daysRemaining} ${cycleStatus.daysRemaining == 1 ? 'day' : 'days'} to ${formatShortMonthDay(cycleStatus.nextPayoutDate)} · Reserved ${reservedTotal == null ? '-' : formatRupiah(reservedTotal)}',
+            style: monoFigureStyle(
+              context,
+              fontSize: 12,
+              color: colors.onSurfaceVariant,
             ),
-            const SizedBox(width: 8),
-            Text('Vault', style: Theme.of(context).textTheme.titleLarge),
-            if (_cycleFunds != null) ...[
-              const Spacer(),
+          ),
+        ],
+      ),
+      header: Padding(
+        padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Cycle ${cycleStatus.cycleNumber} · ${cycleStatus.daysRemaining} ${cycleStatus.daysRemaining == 1 ? 'day' : 'days'} left',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: colors.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    'Vault',
+                    style: Theme.of(context).textTheme.headlineMedium,
+                  ),
+                ],
+              ),
+            ),
+            if (_cycleFunds != null)
               TextButton.icon(
                 key: const Key('vault-new-cycle-button'),
                 onPressed: _openNewCycleSheet,
@@ -508,226 +606,445 @@ class _VaultPageState extends State<VaultPage> {
                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   visualDensity: VisualDensity.compact,
                 ),
-                icon: const Icon(Icons.autorenew, size: 18),
+                icon: const Icon(Icons.autorenew, size: 16),
                 label: const Text('New cycle'),
               ),
-            ],
+            if (widget.onOpenSettings != null)
+              IconButton(
+                key: const Key('app-settings-button'),
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.settings_outlined, size: 20),
+                tooltip: 'Settings',
+                onPressed: widget.onOpenSettings,
+              ),
           ],
         ),
-        const SizedBox(height: 12),
-        if (_isLoading) const Text('Loading saved cycle...'),
-        Container(
-          padding: const EdgeInsets.all(24),
-          decoration: BoxDecoration(
-            color: Theme.of(context).colorScheme.primaryContainer,
-            borderRadius: BorderRadius.circular(24),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text('Money left this cycle'),
-              const SizedBox(height: 8),
-              Text(
-                moneyLeftThisCycle == null
-                    ? '-'
-                    : formatRupiah(moneyLeftThisCycle),
-                key: const Key('money-left-this-cycle'),
-                style: Theme.of(context).textTheme.headlineLarge,
-              ),
-              const SizedBox(height: 8),
-              Text(
-                dailyAllowance == null
-                    ? '-'
-                    : '${formatRupiah(dailyAllowance)} / day',
-                key: const Key('vault-daily-allowance'),
-                style: Theme.of(context).textTheme.titleMedium
-                    ?.copyWith(color: Theme.of(context).colorScheme.primary),
-              ),
-              const SizedBox(height: 2),
-              Text(
-                cycleStatus.isH1Day
-                    ? 'Cycle ${cycleStatus.cycleNumber} (H-1) · 1 dinner today · ${cycleStatus.daysRemaining} ${cycleStatus.daysRemaining == 1 ? 'day' : 'days'} to ${formatShortMonthDay(cycleStatus.nextPayoutDate)}'
-                    : 'Cycle ${cycleStatus.cycleNumber} · ${cycleStatus.daysRemaining} ${cycleStatus.daysRemaining == 1 ? 'day' : 'days'} to ${formatShortMonthDay(cycleStatus.nextPayoutDate)}',
-                key: const Key('vault-cycle-status'),
-              ),
-              const SizedBox(height: 4),
-              const Text('After fixed commitments and recorded spending'),
-            ],
-          ),
-        ),
-        const SizedBox(height: 12),
-        Row(
-          children: [
-            Expanded(
-              child: _SummaryCard(
-                title: 'Commitments',
-                amount: reservedTotal == null
-                    ? '-'
-                    : formatRupiah(reservedTotal),
-                amountKey: const Key('commitments-total'),
-                subtitle: jagoPocketTotal > 0
-                    ? 'Includes ${formatRupiah(jagoPocketTotal)} Jago'
-                    : null,
-              ),
+      ),
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(20, 4, 20, 88),
+        children: [
+          if (_isLoading) const Text('Loading saved cycle...'),
+          Container(
+            padding: const EdgeInsets.all(20),
+            decoration: BoxDecoration(
+              color: colors.surfaceContainerLow,
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: colors.outlineVariant),
             ),
-            Expanded(
-              child: _SummaryCard(
-                title: 'Recent spending',
-                amount: recentSpending == null
-                    ? '-'
-                    : formatRupiah(recentSpending),
-              ),
-            ),
-          ],
-        ),
-        if (_loadError != null) ...[
-          const SizedBox(height: 12),
-          Text(
-            _loadError!,
-            style: TextStyle(color: Theme.of(context).colorScheme.error),
-          ),
-          TextButton(onPressed: _loadCycle, child: const Text('Retry loading')),
-        ],
-        if (!_isLoading && _loadError == null && _cycleFunds == null)
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Set up this cycle',
-                    style: Theme.of(context).textTheme.titleMedium,
-                  ),
-                  const SizedBox(height: 8),
-                  const Text(
-                    'Set your cycle funds and fixed commitments to start planning.',
-                  ),
-                  const SizedBox(height: 12),
-                  SizedBox(
-                    width: double.infinity,
-                    child: FilledButton(
-                      key: const Key('open-cycle-setup'),
-                      onPressed: _openCycleSettings,
-                      child: const Text('Set up this cycle'),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        if (_cycleSavedFeedback)
-          const Padding(
-            padding: EdgeInsets.symmetric(vertical: 4),
-            child: Text('Saved on this device.'),
-          ),
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                SegmentedButton<_VaultMode>(
-                  key: const Key('vault-mode-selector'),
-                  segments: const [
-                    ButtonSegment(
-                      value: _VaultMode.logSpending,
-                      label: Text('Log spending'),
-                      icon: Icon(Icons.edit_note),
-                    ),
-                    ButtonSegment(
-                      value: _VaultMode.adjustBudgets,
-                      label: Text('Adjust budgets'),
-                      icon: Icon(Icons.tune),
-                    ),
-                  ],
-                  selected: {_mode},
-                  onSelectionChanged: (selection) {
-                    setState(() => _mode = selection.first);
-                  },
-                ),
-                const SizedBox(height: 16),
-                if (_mode == _VaultMode.logSpending)
-                  _buildSpendingContent(
-                    savedCategories,
-                    selectedCategoryId,
-                    canRecordExpense,
-                  )
-                else
-                  _buildBudgetContent(
-                    availableToPlan,
-                    budgetTotal,
-                    budgetsExceedAvailable,
+                Text(
+                  'Money left this cycle',
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    color: colors.onSurfaceVariant,
                   ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  moneyLeftThisCycle == null
+                      ? '-'
+                      : formatRupiah(moneyLeftThisCycle),
+                  key: const Key('money-left-this-cycle'),
+                  style: monoFigureStyle(context, fontSize: 28),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  dailyAllowance == null
+                      ? '-'
+                      : '${formatRupiah(dailyAllowance)} / day',
+                  key: const Key('vault-daily-allowance'),
+                  style: monoFigureStyle(
+                    context,
+                    fontSize: 15,
+                    color: colors.primary,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(4),
+                  child: LinearProgressIndicator(
+                    value: remainingRatio,
+                    minHeight: 6,
+                    backgroundColor: colors.surfaceContainer,
+                    valueColor: AlwaysStoppedAnimation(colors.primary),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  cycleStatus.isH1Day
+                      ? 'Cycle ${cycleStatus.cycleNumber} (H-1) · 1 dinner today · ${cycleStatus.daysRemaining} ${cycleStatus.daysRemaining == 1 ? 'day' : 'days'} to ${formatShortMonthDay(cycleStatus.nextPayoutDate)}'
+                      : 'Cycle ${cycleStatus.cycleNumber} · ${cycleStatus.daysRemaining} ${cycleStatus.daysRemaining == 1 ? 'day' : 'days'} to ${formatShortMonthDay(cycleStatus.nextPayoutDate)}',
+                  key: const Key('vault-cycle-status'),
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: colors.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  'After fixed commitments and recorded spending',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: colors.onSurfaceVariant,
+                  ),
+                ),
               ],
             ),
           ),
-        ),
-      ],
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: _SummaryCard(
+                  title: 'Commitments',
+                  amount: reservedTotal == null
+                      ? '-'
+                      : formatRupiah(reservedTotal),
+                  amountKey: const Key('commitments-total'),
+                  subtitle: jagoPocketTotal > 0
+                      ? 'Includes ${formatRupiah(jagoPocketTotal)} Jago'
+                      : null,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: _SummaryCard(
+                  title: 'Recent spending',
+                  amount: recentSpending == null
+                      ? '-'
+                      : formatRupiah(recentSpending),
+                  onTap: _openAllCycleSpending,
+                ),
+              ),
+            ],
+          ),
+          if (_loadError != null) ...[
+            const SizedBox(height: 12),
+            Text(_loadError!, style: TextStyle(color: colors.error)),
+            TextButton(onPressed: _loadCycle, child: const Text('Retry loading')),
+          ],
+          if (!_isLoading && _loadError == null && _cycleFunds == null)
+            Padding(
+              padding: const EdgeInsets.only(top: 12),
+              child: Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Set up this cycle',
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                      const SizedBox(height: 8),
+                      const Text(
+                        'Set your cycle funds and fixed commitments to start planning.',
+                      ),
+                      const SizedBox(height: 12),
+                      SizedBox(
+                        width: double.infinity,
+                        child: FilledButton(
+                          key: const Key('open-cycle-setup'),
+                          onPressed: _openCycleSettings,
+                          child: const Text('Set up this cycle'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          if (_cycleSavedFeedback)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 4),
+              child: Text('Saved on this device.'),
+            ),
+          const SizedBox(height: 16),
+          if (widget.showInlineLogSpending) ...[
+            SegmentedButton<_VaultMode>(
+              key: const Key('vault-mode-selector'),
+              segments: const [
+                ButtonSegment(
+                  value: _VaultMode.logSpending,
+                  label: Text('Log spending'),
+                  icon: Icon(Icons.edit_note),
+                ),
+                ButtonSegment(
+                  value: _VaultMode.adjustBudgets,
+                  label: Text('Adjust budgets'),
+                  icon: Icon(Icons.tune),
+                ),
+              ],
+              selected: {_mode},
+              onSelectionChanged: (selection) {
+                HapticFeedback.selectionClick();
+                setState(() => _mode = selection.first);
+              },
+            ),
+            const SizedBox(height: 16),
+          ] else ...[
+            // Quiet 2-dot page indicator for the swipeable Spending / Budgets deck
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                for (final m in _VaultMode.values)
+                  GestureDetector(
+                    onTap: () {
+                      if (_mode != m) {
+                        HapticFeedback.selectionClick();
+                        setState(() => _mode = m);
+                      }
+                    },
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 220),
+                      curve: Curves.easeOutCubic,
+                      margin: const EdgeInsets.symmetric(horizontal: 4),
+                      width: _mode == m ? 20 : 6,
+                      height: 6,
+                      decoration: BoxDecoration(
+                        color: _mode == m
+                            ? colors.primary
+                            : colors.onSurfaceVariant.withValues(alpha: 0.3),
+                        borderRadius: BorderRadius.circular(3),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 12),
+          ],
+          GestureDetector(
+            key: const Key('vault-mode-swipe-deck'),
+            behavior: HitTestBehavior.translucent,
+            onHorizontalDragEnd: (details) {
+              final vx = details.primaryVelocity ?? 0;
+              if (vx < -180 && _mode == _VaultMode.logSpending) {
+                HapticFeedback.selectionClick();
+                setState(() => _mode = _VaultMode.adjustBudgets);
+              } else if (vx > 180 && _mode == _VaultMode.adjustBudgets) {
+                HapticFeedback.selectionClick();
+                setState(() => _mode = _VaultMode.logSpending);
+              }
+            },
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 280),
+              switchInCurve: Curves.easeOutCubic,
+              switchOutCurve: Curves.easeInCubic,
+              transitionBuilder: (child, anim) {
+                final isBudgets =
+                    child.key == const ValueKey(_VaultMode.adjustBudgets);
+                final begin = Offset(isBudgets ? 0.28 : -0.28, 0);
+                return FadeTransition(
+                  opacity: anim,
+                  child: SlideTransition(
+                    position: Tween(begin: begin, end: Offset.zero).animate(anim),
+                    child: ScaleTransition(
+                      scale: Tween(begin: 0.96, end: 1.0).animate(anim),
+                      child: child,
+                    ),
+                  ),
+                );
+              },
+              child: _mode == _VaultMode.logSpending
+                  ? Container(
+                      key: const ValueKey(_VaultMode.logSpending),
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(16),
+                      decoration: BoxDecoration(
+                        color: colors.surfaceContainerLow,
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(color: colors.outlineVariant),
+                      ),
+                      child: _buildSpendingContent(
+                        savedCategories,
+                        selectedCategoryId,
+                        canRecordExpense,
+                        today,
+                      ),
+                    )
+                  : Container(
+                      key: const ValueKey(_VaultMode.adjustBudgets),
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(16),
+                      decoration: BoxDecoration(
+                        color: colors.surfaceContainerLow,
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(color: colors.outlineVariant),
+                      ),
+                      child: _buildBudgetContent(
+                        availableToPlan,
+                        budgetTotal,
+                        budgetsExceedAvailable,
+                      ),
+                    ),
+            ),
+          ),
+        ],
+      ),
     );
+  }
+
+  bool _sameDay(DateTime a, DateTime b) =>
+      a.year == b.year && a.month == b.month && a.day == b.day;
+
+  void _shiftSpendingDay(DateTime today, int deltaDays) {
+    final base = _selectedSpendingDate ?? today;
+    final next = base.add(Duration(days: deltaDays));
+    if (next.isAfter(today)) return;
+    HapticFeedback.selectionClick();
+    setState(() {
+      _spendingSlideDir = deltaDays;
+      _selectedSpendingDate = _sameDay(next, today) ? null : next;
+    });
   }
 
   Widget _buildSpendingContent(
     List<_BudgetInput> savedCategories,
     int? selectedCategoryId,
     bool canRecordExpense,
+    DateTime today,
   ) {
+    final colors = Theme.of(context).colorScheme;
+    final filterDate = _selectedSpendingDate;
+    final activeDate = filterDate ?? today;
+    final visibleExpenses = _expenses
+        .where((e) => _sameDay(e.spentOn, activeDate))
+        .toList();
+    final visibleCommitmentExpenses = _commitmentExpenses
+        .where((e) => _sameDay(e.spentOn, activeDate))
+        .toList();
+    final dayOffset = filterDate == null
+        ? 0
+        : filterDate.difference(today).inDays;
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _sectionTitle(context, 'Daily spending'),
-        const Text('Each entry reduces its category budget for this cycle.'),
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                filterDate == null
+                    ? 'Today'
+                    : formatShortMonthDay(filterDate),
+                style: Theme.of(context).textTheme.titleSmall,
+              ),
+            ),
+            TextButton(
+              key: const Key('vault-all-cycle-spending'),
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+              ),
+              onPressed: _openAllCycleSpending,
+              child: const Text('All cycle'),
+            ),
+            const SizedBox(width: 4),
+            NotionTodayTrailButton(
+              key: const Key('vault-today-trail'),
+              todayDay: today.day,
+              dayOffset: dayOffset,
+              onScrubDays: (delta) => _shiftSpendingDay(today, delta),
+              onTap: () {
+                if (_selectedSpendingDate != null) {
+                  setState(() {
+                    _spendingSlideDir = 1;
+                    _selectedSpendingDate = null;
+                  });
+                }
+              },
+            ),
+          ],
+        ),
         const SizedBox(height: 8),
-        TextField(
-          key: const Key('daily-expense-amount'),
-          controller: _expenseAmountController,
-          onChanged: (_) => setState(() => _expenseError = null),
-          keyboardType: const TextInputType.numberWithOptions(
-            decimal: false,
-            signed: false,
+        if (widget.showInlineLogSpending) ...[
+          const Text('Each entry reduces its category budget for this cycle.'),
+          const SizedBox(height: 8),
+          TextField(
+            key: const Key('daily-expense-amount'),
+            controller: _expenseAmountController,
+            onChanged: (_) => setState(() => _expenseError = null),
+            keyboardType: const TextInputType.numberWithOptions(
+              decimal: false,
+              signed: false,
+            ),
+            inputFormatters: [RupiahInputFormatter()],
+            decoration: const InputDecoration(labelText: 'Amount spent'),
           ),
-          inputFormatters: [RupiahInputFormatter()],
-          decoration: const InputDecoration(labelText: 'Amount spent'),
-        ),
-        const SizedBox(height: 8),
-        DropdownButtonFormField<int>(
-          key: ValueKey('expense-category-${selectedCategoryId ?? 'none'}'),
-          initialValue: selectedCategoryId,
-          decoration: const InputDecoration(labelText: 'Category'),
-          items: savedCategories
-              .map(
-                (entry) => DropdownMenuItem(
-                  value: entry.id,
-                  child: Text(_categoryDropdownLabel(entry)),
-                ),
-              )
-              .toList(),
-          onChanged: savedCategories.isNotEmpty
-              ? (value) => setState(() {
-                  _selectedBudgetCategoryId = value;
-                  _expenseError = null;
-                })
-              : null,
-        ),
-        if (_expenseError != null)
-          Padding(
-            padding: const EdgeInsets.only(top: 8),
-            child: Text(
-              _expenseError!,
-              style: TextStyle(color: Theme.of(context).colorScheme.error),
+          const SizedBox(height: 8),
+          DropdownButtonFormField<int>(
+            key: ValueKey('expense-category-${selectedCategoryId ?? 'none'}'),
+            initialValue: selectedCategoryId,
+            decoration: const InputDecoration(labelText: 'Category'),
+            items: savedCategories
+                .map(
+                  (entry) => DropdownMenuItem(
+                    value: entry.id,
+                    child: Text(_categoryDropdownLabel(entry)),
+                  ),
+                )
+                .toList(),
+            onChanged: savedCategories.isNotEmpty
+                ? (value) => setState(() {
+                    _selectedBudgetCategoryId = value;
+                    _expenseError = null;
+                  })
+                : null,
+          ),
+          if (_expenseError != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(
+                _expenseError!,
+                style: TextStyle(color: colors.error),
+              ),
+            ),
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton.tonal(
+              onPressed: canRecordExpense ? _recordExpense : null,
+              child: const Text('Add spending'),
             ),
           ),
-        SizedBox(
-          width: double.infinity,
-          child: FilledButton.tonal(
-            onPressed: canRecordExpense ? _recordExpense : null,
-            child: const Text('Add spending'),
+          const SizedBox(height: 8),
+        ],
+        AnimatedSwitcher(
+          duration: const Duration(milliseconds: 220),
+          switchInCurve: Curves.easeOutCubic,
+          switchOutCurve: Curves.easeInCubic,
+          transitionBuilder: (child, anim) {
+            final begin = Offset(_spendingSlideDir < 0 ? -0.14 : 0.14, 0);
+            return FadeTransition(
+              opacity: anim,
+              child: SlideTransition(
+                position: Tween(begin: begin, end: Offset.zero).animate(anim),
+                child: child,
+              ),
+            );
+          },
+          child: KeyedSubtree(
+            key: ValueKey(filterDate?.toIso8601String() ?? 'today'),
+            child: visibleExpenses.isEmpty && visibleCommitmentExpenses.isEmpty
+                ? Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    child: Text(
+                      filterDate == null
+                          ? 'No spending recorded today.'
+                          : 'No spending recorded on this day.',
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: colors.onSurfaceVariant,
+                      ),
+                    ),
+                  )
+                : Column(
+                    children: [
+                      for (final expense in visibleExpenses)
+                        _buildExpenseRow(expense),
+                      for (final expense in visibleCommitmentExpenses)
+                        _buildCommitmentExpenseRow(expense),
+                    ],
+                  ),
           ),
         ),
-        if (_expenses.isEmpty)
-          const Text('No spending recorded this cycle yet.')
-        else
-          for (final expense in _expenses) _buildExpenseRow(expense),
       ],
     );
   }
@@ -1001,7 +1318,98 @@ class _VaultPageState extends State<VaultPage> {
     );
   }
 
-  Widget _buildExpenseRow(DailyExpense expense) {
+  Future<void> _openAllCycleSpending() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (sheetContext) {
+        return StatefulBuilder(
+          builder: (sheetContext, setSheetState) {
+            final total =
+                (sumRupiah(_expenses.map((e) => e.amount)) ?? 0) +
+                (sumRupiah(_commitmentExpenses.map((e) => e.amount)) ?? 0);
+            return SafeArea(
+              top: false,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.sizeOf(sheetContext).height * 0.75,
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              'This cycle\'s spending',
+                              style: Theme.of(
+                                sheetContext,
+                              ).textTheme.titleMedium,
+                            ),
+                          ),
+                          Text(
+                            formatRupiah(total),
+                            style: monoFigureStyle(
+                              sheetContext,
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      if (_expenses.isEmpty && _commitmentExpenses.isEmpty)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 16),
+                          child: Text(
+                            'No spending recorded this cycle yet.',
+                            style: Theme.of(sheetContext).textTheme.bodySmall,
+                          ),
+                        )
+                      else
+                        Flexible(
+                          child: ListView(
+                            shrinkWrap: true,
+                            children: [
+                              for (final expense in _expenses)
+                                _buildExpenseRow(
+                                  expense,
+                                  onDelete: () async {
+                                    await _deleteExpense(expense);
+                                    if (sheetContext.mounted) {
+                                      setSheetState(() {});
+                                    }
+                                  },
+                                ),
+                              for (final expense in _commitmentExpenses)
+                                _buildCommitmentExpenseRow(
+                                  expense,
+                                  onDelete: () async {
+                                    await _deleteCommitmentExpense(expense);
+                                    if (sheetContext.mounted) {
+                                      setSheetState(() {});
+                                    }
+                                  },
+                                ),
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _buildExpenseRow(DailyExpense expense, {VoidCallback? onDelete}) {
     final category = _budgetCategories
         .where((entry) => entry.id == expense.categoryId)
         .firstOrNull;
@@ -1013,12 +1421,56 @@ class _VaultPageState extends State<VaultPage> {
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Text(formatRupiah(expense.amount)),
+          Text(
+            formatRupiah(expense.amount),
+            style: monoFigureStyle(context, fontSize: 13),
+          ),
           IconButton(
             key: Key('delete-expense-${expense.id}'),
             icon: const Icon(Icons.delete_outline),
             tooltip: 'Remove spending',
-            onPressed: () => _deleteExpense(expense),
+            onPressed: onDelete ?? () => _deleteExpense(expense),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _deleteCommitmentExpense(CommitmentExpense expense) async {
+    try {
+      await _store.deleteCommitmentExpense(expense.id);
+      if (!mounted) return;
+      await _loadCycle();
+    } catch (error) {
+      debugPrint('Failed to delete commitment expense: $error');
+    }
+  }
+
+  Widget _buildCommitmentExpenseRow(
+    CommitmentExpense expense, {
+    VoidCallback? onDelete,
+  }) {
+    return ListTile(
+      key: Key('commitment-expense-${expense.id}'),
+      contentPadding: EdgeInsets.zero,
+      title: Text('${expense.commitmentCategory} · Commitment'),
+      subtitle: Text(_dateLabel(expense.spentOn)),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            formatRupiah(expense.amount),
+            style: monoFigureStyle(
+              context,
+              fontSize: 13,
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
+          ),
+          IconButton(
+            key: Key('delete-commitment-expense-${expense.id}'),
+            icon: const Icon(Icons.delete_outline),
+            tooltip: 'Remove commitment spending',
+            onPressed: onDelete ?? () => _deleteCommitmentExpense(expense),
           ),
         ],
       ),
@@ -1046,31 +1498,35 @@ class _SummaryCard extends StatelessWidget {
     required this.amount,
     this.amountKey,
     this.subtitle,
+    this.onTap,
   });
 
   final String title;
   final String amount;
   final Key? amountKey;
   final String? subtitle;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(title),
-            const SizedBox(height: 8),
-            Text(amount, key: amountKey),
-            if (subtitle != null) ...[
-              const SizedBox(height: 4),
-              Text(subtitle!, style: Theme.of(context).textTheme.bodySmall),
-            ],
+    final content = Padding(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(title),
+          const SizedBox(height: 8),
+          Text(amount, key: amountKey),
+          if (subtitle != null) ...[
+            const SizedBox(height: 4),
+            Text(subtitle!, style: Theme.of(context).textTheme.bodySmall),
           ],
-        ),
+        ],
       ),
+    );
+    return Card(
+      clipBehavior: Clip.antiAlias,
+      child: onTap == null ? content : InkWell(onTap: onTap, child: content),
     );
   }
 }

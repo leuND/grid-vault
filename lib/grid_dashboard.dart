@@ -1,19 +1,44 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+import 'package:grid_vault/app_theme.dart';
 import 'package:grid_vault/calendar_sync.dart';
 import 'package:grid_vault/day_planner.dart';
+import 'package:grid_vault/stoic_widgets.dart';
 import 'package:grid_vault/task_parser.dart';
 import 'package:grid_vault/task_store.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:path/path.dart' as p;
+import 'package:sqflite/sqflite.dart';
+
+Color _calendarAccentColor(TaskCalendar calendar) {
+  return switch (calendar) {
+    TaskCalendar.collegeMain => LabBenchColors.fieldOlive,
+    TaskCalendar.research => LabBenchColors.finBlue,
+    TaskCalendar.collegeSides => LabBenchColors.copperTrace,
+    TaskCalendar.mainSchedule => LabBenchColors.steelGrey,
+  };
+}
 
 class GridDashboard extends StatefulWidget {
   const GridDashboard({
     super.key,
     this.store,
     this.reloadToken = 0,
+    this.addTaskToken = 0,
+    this.showAddTaskButton = true,
+    this.onOpenSettings,
+    this.onSheetVisibilityChanged,
     this.calendarSyncService,
   });
 
   final TaskStore? store;
   final int reloadToken;
+  final int addTaskToken;
+  final bool showAddTaskButton;
+  final VoidCallback? onOpenSettings;
+  final ValueChanged<bool>? onSheetVisibilityChanged;
   final CalendarSyncService? calendarSyncService;
 
   @override
@@ -40,6 +65,86 @@ class _GridDashboardState extends State<GridDashboard> {
         widget.calendarSyncService ?? GoogleCalendarSyncService();
     _selectedDate = _today();
     _loadTasks();
+    _restoreAndSilentSyncCalendar();
+  }
+
+  Future<File> _remoteCacheFile() async =>
+      File(p.join(await getDatabasesPath(), 'remote_events_cache.json'));
+
+  Future<void> _saveCachedRemoteEvents(List<RemoteCalendarEvent> events) async {
+    if (_calendarSyncService is! GoogleCalendarSyncService) return;
+    try {
+      final payload = events
+          .map(
+            (e) => {
+              'eventId': e.eventId,
+              'calendarId': e.calendarId,
+              'calendar': e.calendar.name,
+              'title': e.title,
+              'start': e.start.toIso8601String(),
+              'end': e.end.toIso8601String(),
+              'isAllDay': e.isAllDay,
+              'updatedAt': e.updatedAt?.toIso8601String(),
+            },
+          )
+          .toList();
+      final file = await _remoteCacheFile();
+      await file.writeAsString(jsonEncode(payload));
+    } catch (_) {}
+  }
+
+  Future<void> _restoreAndSilentSyncCalendar() async {
+    if (_calendarSyncService is! GoogleCalendarSyncService) return;
+    // 1. Show cached calendar events immediately on cold launch.
+    try {
+      final file = await _remoteCacheFile();
+      if (await file.exists()) {
+        final decoded = jsonDecode(await file.readAsString()) as List<dynamic>;
+        final cached = decoded.map((raw) {
+          final map = raw as Map<String, dynamic>;
+          final calName = map['calendar'] as String?;
+          final cal = TaskCalendar.values.firstWhere(
+            (v) => v.name == calName,
+            orElse: () => TaskCalendar.mainSchedule,
+          );
+          return RemoteCalendarEvent(
+            eventId: map['eventId'] as String,
+            calendarId: map['calendarId'] as String,
+            calendar: cal,
+            title: map['title'] as String,
+            start: DateTime.parse(map['start'] as String),
+            end: DateTime.parse(map['end'] as String),
+            isAllDay: (map['isAllDay'] as bool?) ?? false,
+            updatedAt: map['updatedAt'] != null
+                ? DateTime.parse(map['updatedAt'] as String)
+                : null,
+          );
+        }).toList();
+        if (mounted && cached.isNotEmpty) {
+          setState(() => _remoteEvents = cached);
+        }
+      }
+    } catch (_) {}
+
+    // 2. Silently refresh from Google Calendar if already signed in.
+    try {
+      final account = await _calendarSyncService.currentAccount();
+      if (account == null || !mounted) return;
+      final today = _today();
+      final summary = await pullAndReconcileCalendar(
+        store: _store,
+        service: _calendarSyncService,
+        windowStart: today.subtract(const Duration(days: 1)),
+        windowEnd: today.add(const Duration(days: 14)),
+      );
+      final refreshedTasks = await _store.loadAll();
+      await _saveCachedRemoteEvents(summary.remoteEvents);
+      if (!mounted) return;
+      setState(() {
+        _tasks = refreshedTasks;
+        _remoteEvents = summary.remoteEvents;
+      });
+    } catch (_) {}
   }
 
   @override
@@ -47,6 +152,11 @@ class _GridDashboardState extends State<GridDashboard> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.reloadToken != widget.reloadToken) {
       _loadTasks();
+    }
+    if (oldWidget.addTaskToken != widget.addTaskToken) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _openAddTaskSheet();
+      });
     }
   }
 
@@ -94,6 +204,7 @@ class _GridDashboardState extends State<GridDashboard> {
         service: _calendarSyncService,
         plannerSettings: _plannerSettings,
         onPulled: (allTasks, remoteEvents) async {
+          await _saveCachedRemoteEvents(remoteEvents);
           if (!mounted) return;
           setState(() {
             _tasks = allTasks;
@@ -146,11 +257,17 @@ class _GridDashboardState extends State<GridDashboard> {
   }
 
   Future<void> _openAddTaskSheet() async {
-    final newTask = await showModalBottomSheet<GridTask>(
-      context: context,
-      isScrollControlled: true,
-      builder: (context) => _AddTaskSheet(initialDate: _selectedDate),
-    );
+    widget.onSheetVisibilityChanged?.call(true);
+    GridTask? newTask;
+    try {
+      newTask = await showModalBottomSheet<GridTask>(
+        context: context,
+        isScrollControlled: true,
+        builder: (context) => _AddTaskSheet(initialDate: _selectedDate),
+      );
+    } finally {
+      widget.onSheetVisibilityChanged?.call(false);
+    }
     if (newTask == null) return;
     try {
       final saved = await _store.add(newTask);
@@ -446,37 +563,169 @@ class _GridDashboardState extends State<GridDashboard> {
           ),
     };
 
-    return ListView(
-      padding: const EdgeInsets.all(20),
-      children: [
-        Row(
+    final todayPlan = todayTasks.isEmpty && todayExternalBlocks.isEmpty
+        ? null
+        : buildDayPlan(
+            todayTasks,
+            settings: _plannerSettings,
+            externalBusyBlocks: todayExternalBlocks,
+          );
+    final todayNonBreaks =
+        todayPlan?.blocks
+            .where((b) => b.kind != ScheduleBlockKind.breakBlock)
+            .toList() ??
+        const <ScheduleBlock>[];
+    final totalTodayMinutes = todayNonBreaks.fold<int>(
+      0,
+      (sum, b) => sum + (b.endMinutes - b.startMinutes),
+    );
+    final todayHoursText = totalTodayMinutes >= 60
+        ? '${totalTodayMinutes ~/ 60}h ${totalTodayMinutes % 60}m'
+        : '${totalTodayMinutes}m';
+    final selectedOffset = _selectedDate.difference(today).inDays;
+
+    return JoiPullSummaryShell(
+      handleKey: const Key('grid-summary-handle'),
+      summary: InkWell(
+        key: const Key('grid-summary-open-schedule'),
+        borderRadius: BorderRadius.circular(12),
+        onTap: () => _openSchedulePage(today, true),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Icon(Icons.grid_view_rounded, color: colors.primary),
-            const SizedBox(width: 8),
-            Text('Grid', style: Theme.of(context).textTheme.titleLarge),
-            const Spacer(),
+            Row(
+              children: [
+                Container(
+                  width: 6,
+                  height: 6,
+                  decoration: BoxDecoration(
+                    color: colors.primary,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  'Today · ${_formatShortDate(today)}',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: colors.onSurfaceVariant,
+                  ),
+                ),
+                const Spacer(),
+                Text(
+                  'Full schedule →',
+                  style: Theme.of(
+                    context,
+                  ).textTheme.labelSmall?.copyWith(color: colors.primary),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(
+              todayNonBreaks.isEmpty
+                  ? 'Clear day — nothing scheduled yet.'
+                  : '${todayNonBreaks.length} ${todayNonBreaks.length == 1 ? 'block' : 'blocks'} ($todayHoursText) scheduled today.',
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+            if (todayNonBreaks.isNotEmpty) ...[
+              const SizedBox(height: 6),
+              Text(
+                'First: ${formatMinutes24h(todayNonBreaks.first.startMinutes)} · ${todayNonBreaks.first.title}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: monoFigureStyle(
+                  context,
+                  fontSize: 12,
+                  color: colors.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+      header: Padding(
+        padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    isSelectedToday
+                        ? 'Today · ${_formatShortDate(today)}'
+                        : _formatShortDate(_selectedDate),
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: colors.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    'Grid',
+                    style: Theme.of(context).textTheme.headlineMedium,
+                  ),
+                ],
+              ),
+            ),
+            NotionTodayTrailButton(
+              key: const Key('grid-today-trail'),
+              todayDay: today.day,
+              dayOffset: selectedOffset,
+              onScrubDays: (delta) {
+                final next = _selectedDate.add(Duration(days: delta));
+                setState(() {
+                  _selectedDate = next;
+                  _weekOffset = _weekDifference(
+                    todayMonday,
+                    _mondayOfWeek(next),
+                  );
+                });
+              },
+              onTap: () {
+                setState(() {
+                  _selectedDate = today;
+                  _weekOffset = 0;
+                });
+              },
+            ),
+            const SizedBox(width: 4),
             IconButton(
               key: const Key('grid-sync-calendar'),
+              visualDensity: VisualDensity.compact,
               icon: _syncingCalendar
                   ? const SizedBox(
                       width: 18,
                       height: 18,
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
-                  : const Icon(Icons.sync),
+                  : const Icon(Icons.sync, size: 20),
               tooltip: 'Sync Google Calendar',
               onPressed: _syncingCalendar ? null : _syncCalendar,
             ),
+            if (widget.onOpenSettings != null)
+              IconButton(
+                key: const Key('grid-settings-button'),
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.settings_outlined, size: 20),
+                tooltip: 'Settings',
+                onPressed: widget.onOpenSettings,
+              ),
           ],
         ),
-        const SizedBox(height: 20),
-        _TodayPreview(
-          colors: colors,
-          tasks: todayTasks,
-          externalBlocks: todayExternalBlocks,
-          onTap: () => _openSchedulePage(today, true),
-        ),
-        const SizedBox(height: 28),
+      ),
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(20, 4, 20, 88),
+        children: [
+          if (widget.showAddTaskButton) ...[
+            _TodayPreview(
+              colors: colors,
+              tasks: todayTasks,
+              externalBlocks: todayExternalBlocks,
+              onTap: () => _openSchedulePage(today, true),
+            ),
+            const SizedBox(height: 24),
+          ],
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
@@ -505,8 +754,10 @@ class _GridDashboardState extends State<GridDashboard> {
             ),
           ],
         ),
-        const SizedBox(height: 12),
-        _TaskEntryCard(colors: colors, onTap: _openAddTaskSheet),
+        if (widget.showAddTaskButton) ...[
+          const SizedBox(height: 12),
+          _TaskEntryCard(colors: colors, onTap: _openAddTaskSheet),
+        ],
         if (selectedTasks.isNotEmpty) ...[
           const SizedBox(height: 12),
           for (var index = 0; index < selectedTasks.length; index++) ...[
@@ -627,6 +878,7 @@ class _GridDashboardState extends State<GridDashboard> {
           ),
         ],
       ],
+    ),
     );
   }
 
@@ -832,6 +1084,7 @@ class _FullDaySchedulePageState extends State<_FullDaySchedulePage> {
   int? _draggingTaskId;
   int _dragBaseStartMinutes = 0;
   double _dragDeltaPx = 0;
+  double _dragVisualDy = 0;
   int? _dragPreviewStartMinutes;
 
   @override
@@ -1135,64 +1388,101 @@ class _FullDaySchedulePageState extends State<_FullDaySchedulePage> {
         ? 'Fixed class · ${task.durationMinutes}m'
         : 'Focus session · ${task.durationMinutes}m';
 
-    return AnimatedContainer(
-      duration: const Duration(milliseconds: 140),
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
-      decoration: BoxDecoration(
-        color: isDragging ? colors.primaryContainer.withValues(alpha: 0.45) : null,
-        border: Border.all(
-          color: isDragging ? colors.primary : colors.outlineVariant,
-          width: isDragging ? 1.5 : 1,
-        ),
-        borderRadius: BorderRadius.circular(14),
-      ),
-      child: Row(
-        children: [
-          GestureDetector(
-            key: Key('schedule-task-drag-${task.id}'),
-            behavior: HitTestBehavior.opaque,
-            onVerticalDragStart: (_) {
-              setState(() {
-                _draggingTaskId = task.id;
-                _dragBaseStartMinutes = block.startMinutes;
-                _dragDeltaPx = 0;
-                _dragPreviewStartMinutes = block.startMinutes;
-              });
-            },
-            onVerticalDragUpdate: (details) {
-              if (_draggingTaskId != task.id) return;
-              _dragDeltaPx += details.delta.dy;
-              final stepShift = (_dragDeltaPx / 18).round() * 15;
-              final maxStart = widget.plannerSettings.allowPastMidnight
-                  ? 1680
-                  : (1440 - task.durationMinutes).clamp(0, 1425);
-              final nextStart = (_dragBaseStartMinutes + stepShift).clamp(
-                0,
-                maxStart,
-              );
-              if (nextStart != _dragPreviewStartMinutes) {
-                setState(() => _dragPreviewStartMinutes = nextStart);
-              }
-            },
-            onVerticalDragEnd: (_) {
-              final target = _dragPreviewStartMinutes;
-              final moved = target != null && target != _dragBaseStartMinutes;
-              setState(() {
-                _draggingTaskId = null;
-                _dragPreviewStartMinutes = null;
-                _dragDeltaPx = 0;
-              });
-              if (moved) {
-                _commitDrag(task, target);
-              }
-            },
-            onVerticalDragCancel: () {
-              setState(() {
-                _draggingTaskId = null;
-                _dragPreviewStartMinutes = null;
-                _dragDeltaPx = 0;
-              });
-            },
+    return Transform.translate(
+      offset: Offset(0, isDragging ? _dragVisualDy.clamp(-52.0, 52.0) : 0),
+      child: AnimatedScale(
+        scale: isDragging ? 1.025 : 1.0,
+        duration: const Duration(milliseconds: 160),
+        curve: Curves.easeOutCubic,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 140),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+          decoration: BoxDecoration(
+            color: isDragging
+                ? colors.surfaceContainer
+                : colors.surfaceContainerLow,
+            border: Border.all(
+              color: isDragging ? colors.primary : colors.outlineVariant,
+              width: isDragging ? 1.5 : 1,
+            ),
+            borderRadius: BorderRadius.circular(14),
+            boxShadow: isDragging
+                ? [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.22),
+                      blurRadius: 16,
+                      offset: const Offset(0, 6),
+                    ),
+                  ]
+                : null,
+          ),
+          child: IntrinsicHeight(
+            child: Row(
+              children: [
+                Container(
+                  width: 3,
+                  margin: const EdgeInsets.symmetric(vertical: 4),
+                  decoration: BoxDecoration(
+                    color: _calendarAccentColor(task.calendar),
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+                const SizedBox(width: 4),
+                GestureDetector(
+                  key: Key('schedule-task-drag-${task.id}'),
+                  behavior: HitTestBehavior.opaque,
+                  onVerticalDragStart: (_) {
+                    HapticFeedback.selectionClick();
+                    setState(() {
+                      _draggingTaskId = task.id;
+                      _dragBaseStartMinutes = block.startMinutes;
+                      _dragDeltaPx = 0;
+                      _dragVisualDy = 0;
+                      _dragPreviewStartMinutes = block.startMinutes;
+                    });
+                  },
+                  onVerticalDragUpdate: (details) {
+                    if (_draggingTaskId != task.id) return;
+                    _dragDeltaPx += details.delta.dy;
+                    final stepShift = (_dragDeltaPx / 18).round() * 15;
+                    final maxStart = widget.plannerSettings.allowPastMidnight
+                        ? 1680
+                        : (1440 - task.durationMinutes).clamp(0, 1425);
+                    final nextStart = (_dragBaseStartMinutes + stepShift).clamp(
+                      0,
+                      maxStart,
+                    );
+                    if (nextStart != _dragPreviewStartMinutes) {
+                      HapticFeedback.selectionClick();
+                    }
+                    setState(() {
+                      _dragVisualDy = _dragDeltaPx * 0.55;
+                      _dragPreviewStartMinutes = nextStart;
+                    });
+                  },
+                  onVerticalDragEnd: (_) {
+                    final target = _dragPreviewStartMinutes;
+                    final moved =
+                        target != null && target != _dragBaseStartMinutes;
+                    setState(() {
+                      _draggingTaskId = null;
+                      _dragPreviewStartMinutes = null;
+                      _dragDeltaPx = 0;
+                      _dragVisualDy = 0;
+                    });
+                    if (moved) {
+                      HapticFeedback.lightImpact();
+                      _commitDrag(task, target);
+                    }
+                  },
+                  onVerticalDragCancel: () {
+                    setState(() {
+                      _draggingTaskId = null;
+                      _dragPreviewStartMinutes = null;
+                      _dragDeltaPx = 0;
+                      _dragVisualDy = 0;
+                    });
+                  },
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
               child: Icon(
@@ -1219,7 +1509,9 @@ class _FullDaySchedulePageState extends State<_FullDaySchedulePage> {
                   children: [
                     Text(
                       displayRange,
-                      style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                      style: monoFigureStyle(
+                        context,
+                        fontSize: 12,
                         color: isDragging || isFixed
                             ? colors.primary
                             : colors.secondary,
@@ -1241,14 +1533,17 @@ class _FullDaySchedulePageState extends State<_FullDaySchedulePage> {
               ),
             ),
           ),
-          IconButton(
-            key: Key('schedule-task-delete-${task.id}'),
-            icon: const Icon(Icons.delete_outline),
-            tooltip: 'Delete task',
-            onPressed: () => _handleDelete(task),
-          ),
-        ],
+            IconButton(
+              key: Key('schedule-task-delete-${task.id}'),
+              icon: const Icon(Icons.delete_outline),
+              tooltip: 'Delete task',
+              onPressed: () => _handleDelete(task),
+            ),
+          ],
+        ),
       ),
+    ),
+    ),
     );
   }
 }
@@ -2411,53 +2706,67 @@ class _TaskListTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
       decoration: BoxDecoration(
+        color: colors.surfaceContainerLow,
         border: Border.all(color: colors.outlineVariant),
         borderRadius: BorderRadius.circular(14),
       ),
-      child: Row(
-        children: [
-          Checkbox(
-            key: checkboxKey,
-            value: task.isDone,
-            onChanged: (value) => onToggleDone(value ?? false),
-          ),
-          Expanded(
-            child: InkWell(
-              key: Key('task-edit-${task.id}'),
-              borderRadius: BorderRadius.circular(8),
-              onTap: onTap,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 4),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      task.title,
-                      style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                        decoration: task.isDone
-                            ? TextDecoration.lineThrough
-                            : null,
+      child: IntrinsicHeight(
+        child: Row(
+          children: [
+            Container(
+              width: 3,
+              margin: const EdgeInsets.symmetric(vertical: 4),
+              decoration: BoxDecoration(
+                color: _calendarAccentColor(task.calendar),
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+            const SizedBox(width: 4),
+            Checkbox(
+              key: checkboxKey,
+              value: task.isDone,
+              onChanged: (value) => onToggleDone(value ?? false),
+            ),
+            Expanded(
+              child: InkWell(
+                key: Key('task-edit-${task.id}'),
+                borderRadius: BorderRadius.circular(8),
+                onTap: onTap,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        task.title,
+                        style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                          decoration: task.isDone
+                              ? TextDecoration.lineThrough
+                              : null,
+                        ),
                       ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      _formatDetailMeta(task, showDate: showDate),
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
-                  ],
+                      const SizedBox(height: 2),
+                      Text(
+                        _formatDetailMeta(task, showDate: showDate),
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: colors.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
-          ),
-          IconButton(
-            key: deleteKey,
-            icon: const Icon(Icons.delete_outline),
-            tooltip: 'Delete task',
-            onPressed: onDelete,
-          ),
-        ],
+            IconButton(
+              key: deleteKey,
+              icon: const Icon(Icons.delete_outline),
+              tooltip: 'Delete task',
+              onPressed: onDelete,
+            ),
+          ],
+        ),
       ),
     );
   }

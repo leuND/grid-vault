@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import 'app_theme.dart';
 import 'calendar_sync.dart';
 import 'cycle_dates.dart';
 import 'cycle_store.dart';
@@ -155,6 +156,36 @@ class SettingsPage extends StatelessWidget {
       appBar: AppBar(title: const Text('Settings')),
       body: ListView(
         children: [
+          _sectionHeader(context, 'Appearance'),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+            child: ValueListenableBuilder<ThemeMode>(
+              valueListenable: appThemeMode,
+              builder: (context, mode, _) => SegmentedButton<ThemeMode>(
+                key: const Key('settings-theme-mode'),
+                segments: const [
+                  ButtonSegment(
+                    value: ThemeMode.light,
+                    label: Text('Light'),
+                    icon: Icon(Icons.light_mode_outlined),
+                  ),
+                  ButtonSegment(
+                    value: ThemeMode.dark,
+                    label: Text('Dark'),
+                    icon: Icon(Icons.dark_mode_outlined),
+                  ),
+                  ButtonSegment(
+                    value: ThemeMode.system,
+                    label: Text('Device'),
+                    icon: Icon(Icons.brightness_auto_outlined),
+                  ),
+                ],
+                selected: {mode},
+                onSelectionChanged: (selection) =>
+                    setAppThemeMode(selection.first),
+              ),
+            ),
+          ),
           _sectionHeader(context, 'Vault'),
           ListTile(
             key: const Key('settings-vault-cycle'),

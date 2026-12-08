@@ -756,4 +756,49 @@ void main() {
       await directory.delete(recursive: true);
     }
   });
+
+  test('tracks commitment envelope spending without double-deducting and resets on rollover', () async {
+    final directory = await Directory.systemTemp.createTemp('cycle_store_v7_');
+    final store = CycleStore(databasePath: '${directory.path}/grid_vault.db');
+    try {
+      await store.save(
+        const CycleData(
+          funds: 500000,
+          commitments: [Commitment(category: 'Water', amount: 40000)],
+        ),
+      );
+      final exp = await store.recordCommitmentExpense(
+        commitmentCategory: 'Water',
+        amount: 5000,
+        spentOn: DateTime(2026, 12, 7),
+      );
+      final loaded = await store.load();
+      expect(loaded.commitmentExpenses, hasLength(1));
+      expect(loaded.commitmentExpenses.single.amount, 5000);
+      expect(loaded.expenses, isEmpty);
+
+      await expectLater(
+        () => store.recordCommitmentExpense(
+          commitmentCategory: 'Water',
+          amount: 40000,
+          spentOn: DateTime(2026, 12, 7),
+        ),
+        throwsArgumentError,
+      );
+
+      await store.deleteCommitmentExpense(exp.id);
+      expect((await store.load()).commitmentExpenses, isEmpty);
+
+      await store.recordCommitmentExpense(
+        commitmentCategory: 'Water',
+        amount: 5000,
+        spentOn: DateTime(2026, 12, 7),
+      );
+      final rolled = await store.startNewCycle(newFunds: 500000);
+      expect(rolled.commitmentExpenses, isEmpty);
+    } finally {
+      await store.close();
+      await directory.delete(recursive: true);
+    }
+  });
 }

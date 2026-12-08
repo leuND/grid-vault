@@ -388,7 +388,11 @@ void main() {
         ],
       ),
     );
-    await tester.pumpWidget(MaterialApp(home: VaultPage(store: store)));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: VaultPage(store: store, clock: () => DateTime(2026, 12, 6)),
+      ),
+    );
     await tester.pumpAndSettle();
 
     expect(
@@ -416,6 +420,50 @@ void main() {
       '1.000.000',
     );
   });
+
+  testWidgets(
+    'Today spending shows only today while All cycle sheet shows full cycle',
+    (tester) async {
+      final store = _MemoryCycleStore(
+        cycle: CycleData(
+          funds: 1000000,
+          budgetCategories: const [
+            BudgetCategory(id: 1, category: 'Food', amount: 500000),
+          ],
+          expenses: [
+            DailyExpense(
+              id: 1,
+              categoryId: 1,
+              amount: 50000,
+              spentOn: DateTime(2026, 12, 8),
+            ),
+            DailyExpense(
+              id: 2,
+              categoryId: 1,
+              amount: 75000,
+              spentOn: DateTime(2026, 12, 6),
+            ),
+          ],
+        ),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: VaultPage(store: store, clock: () => DateTime(2026, 12, 8)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('daily-expense-1')), findsOneWidget);
+      expect(find.byKey(const Key('daily-expense-2')), findsNothing);
+
+      await _ensureAndTap(
+        tester,
+        find.byKey(const Key('vault-all-cycle-spending')),
+      );
+      expect(find.text("This cycle's spending"), findsOneWidget);
+      expect(find.byKey(const Key('daily-expense-2')), findsOneWidget);
+    },
+  );
 
   testWidgets(
     'changing category in Log spending works after moving a budget slider without saving',
@@ -716,19 +764,25 @@ void main() {
     );
   });
 
-  test('buildLabBenchTheme uses Lab Bench palette colors', () {
-    final theme = buildLabBenchTheme();
+  test('buildLabBenchTheme uses Stoic Lab Bench light and dark palettes', () {
+    final light = buildLabBenchTheme();
+    final dark = buildStoicDarkTheme();
 
-    expect(theme.colorScheme.brightness, Brightness.light);
-    expect(theme.colorScheme.primary, LabBenchColors.deepIndigo);
-    expect(theme.colorScheme.surface, LabBenchColors.labPaper);
-    expect(theme.scaffoldBackgroundColor, LabBenchColors.labPaper);
-    expect(theme.appBarTheme.backgroundColor, LabBenchColors.labPaper);
-    expect(theme.cardTheme.color, LabBenchColors.cardSurface);
+    expect(light.colorScheme.brightness, Brightness.light);
+    expect(light.colorScheme.primary, LabBenchColors.fieldOlive);
+    expect(light.colorScheme.surface, LabBenchColors.labPaper);
+    expect(light.scaffoldBackgroundColor, LabBenchColors.labPaper);
+    expect(light.appBarTheme.backgroundColor, LabBenchColors.labPaper);
+    expect(light.cardTheme.color, LabBenchColors.cardSurface);
     expect(
-      theme.navigationBarTheme.backgroundColor,
-      LabBenchColors.cardSurface,
+      light.navigationBarTheme.backgroundColor,
+      LabBenchColors.labPaper,
     );
+
+    expect(dark.colorScheme.brightness, Brightness.dark);
+    expect(dark.colorScheme.primary, LabBenchColors.mossLight);
+    expect(dark.scaffoldBackgroundColor, LabBenchColors.benchBlack);
+    expect(dark.cardTheme.color, LabBenchColors.benchCard);
   });
 
   testWidgets(
