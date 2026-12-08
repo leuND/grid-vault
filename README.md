@@ -8,11 +8,11 @@
 
 | Vault (Light) | Vault (Dark) | Log Expense (Light) | Log Expense (Dark) |
 | :---: | :---: | :---: | :---: |
-| ![Vault Light](screenshots/Screenshot_1796704619.png) | ![Vault Dark](screenshots/Screenshot_1796704611.png) | ![Log Expense Light](screenshots/Screenshot_1796704817.png) | ![Log Expense Dark](screenshots/Screenshot_1796704811.png) |
+| ![Vault Light](https://github.com/user-attachments/assets/984cdced-6c3b-4778-a305-76c7f4155dbc) | ![Vault Dark](https://github.com/user-attachments/assets/cb54ce49-ea1e-45ac-9bfd-5ed93acf8aa3) | ![Log Expense Light](https://github.com/user-attachments/assets/702abd3f-adc3-441f-94b1-dee70800dfd1) | ![Log Expense Dark](https://github.com/user-attachments/assets/d03fbef5-d5fe-446d-a723-badc15b85cb6) |
 
 | Grid (Light) | Grid (Dark) | Add Task (Light) | Add Task (Dark) |
 | :---: | :---: | :---: | :---: |
-| ![Grid Light](screenshots/Screenshot_1796704758.png) | ![Grid Dark](screenshots/Screenshot_1796704764.png) | ![Add Task Light](screenshots/Screenshot_1796704801.png) | ![Add Task Dark](screenshots/Screenshot_1796704806.png) |
+| ![Grid Light](https://github.com/user-attachments/assets/026ee7a2-5c31-4cdd-9dec-1ff23373f53f) | ![Grid Dark](https://github.com/user-attachments/assets/7b16190f-54aa-4f7d-873c-bde8658fd34a) | ![Add Task Light](https://github.com/user-attachments/assets/939c0dcb-982f-4e9d-9fbf-9edabfef0dc7) | ![Add Task Dark](https://github.com/user-attachments/assets/28456f5e-d92b-4bdf-8186-e443958a47c4) |
 
 ---
 
