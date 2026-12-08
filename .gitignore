@@ -46,3 +46,7 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
+
+# Local notes & agent docs (kept locally, not pushed)
+docs/
+HANDOFF.md
