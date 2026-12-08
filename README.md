@@ -4,6 +4,16 @@
 
 **[Download the latest APK on Releases](../../releases)**
 
+## Screenshots
+
+| Vault (Light) | Vault (Dark) | Log Expense (Light) | Log Expense (Dark) |
+| :---: | :---: | :---: | :---: |
+| ![Vault Light](screenshots/Screenshot_1796704619.png) | ![Vault Dark](screenshots/Screenshot_1796704611.png) | ![Log Expense Light](screenshots/Screenshot_1796704817.png) | ![Log Expense Dark](screenshots/Screenshot_1796704811.png) |
+
+| Grid (Light) | Grid (Dark) | Add Task (Light) | Add Task (Dark) |
+| :---: | :---: | :---: | :---: |
+| ![Grid Light](screenshots/Screenshot_1796704758.png) | ![Grid Dark](screenshots/Screenshot_1796704764.png) | ![Add Task Light](screenshots/Screenshot_1796704801.png) | ![Add Task Dark](screenshots/Screenshot_1796704806.png) |
+
 ---
 
 ## Vault — Semi-Monthly Cashflow & Budgets

@@ -6,6 +6,7 @@ import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
 final ValueNotifier<ThemeMode> appThemeMode = ValueNotifier(ThemeMode.system);
+final ValueNotifier<bool> appDynamicColor = ValueNotifier(false);
 
 Future<void> loadSavedThemeMode() async {
   try {
@@ -25,6 +26,22 @@ Future<void> setAppThemeMode(ThemeMode mode) async {
   try {
     final file = File(p.join(await getDatabasesPath(), 'theme_mode.txt'));
     await file.writeAsString(mode.name);
+  } catch (_) {}
+}
+
+Future<void> loadSavedDynamicColor() async {
+  try {
+    final file = File(p.join(await getDatabasesPath(), 'dynamic_color.txt'));
+    if (!await file.exists()) return;
+    appDynamicColor.value = (await file.readAsString()).trim() == 'true';
+  } catch (_) {}
+}
+
+Future<void> setAppDynamicColor(bool enabled) async {
+  appDynamicColor.value = enabled;
+  try {
+    final file = File(p.join(await getDatabasesPath(), 'dynamic_color.txt'));
+    await file.writeAsString(enabled ? 'true' : 'false');
   } catch (_) {}
 }
 
@@ -66,6 +83,12 @@ TextStyle monoFigureStyle(
 }
 
 ThemeData buildLabBenchTheme() => buildStoicLightTheme();
+
+ThemeData buildThemeFromScheme(ColorScheme scheme) => _buildStoicTheme(
+  scheme: scheme,
+  primaryActionBg: scheme.primary,
+  primaryActionFg: scheme.onPrimary,
+);
 
 ThemeData buildStoicLightTheme() {
   const hairline = Color(0x141F1B16); // primary text at 8%

@@ -186,6 +186,18 @@ class SettingsPage extends StatelessWidget {
               ),
             ),
           ),
+          ValueListenableBuilder<bool>(
+            valueListenable: appDynamicColor,
+            builder: (context, enabled, _) => SwitchListTile(
+              key: const Key('settings-dynamic-color'),
+              title: const Text('Use wallpaper colors'),
+              subtitle: const Text(
+                'Material You palette on supported devices',
+              ),
+              value: enabled,
+              onChanged: setAppDynamicColor,
+            ),
+          ),
           _sectionHeader(context, 'Vault'),
           ListTile(
             key: const Key('settings-vault-cycle'),

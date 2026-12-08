@@ -1,3 +1,4 @@
+import 'package:dynamic_color/dynamic_color.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -13,7 +14,7 @@ import 'vault_page.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await loadSavedThemeMode();
+  await Future.wait([loadSavedThemeMode(), loadSavedDynamicColor()]);
   runApp(const MyApp());
 }
 
@@ -25,14 +26,23 @@ class MyApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ValueListenableBuilder<ThemeMode>(
-      valueListenable: appThemeMode,
-      builder: (context, mode, _) => MaterialApp(
-        title: 'Grid & Vault',
-        theme: _lightTheme,
-        darkTheme: _darkTheme,
-        themeMode: mode,
-        home: const MyHomePage(title: 'Grid & Vault'),
+    return DynamicColorBuilder(
+      builder: (lightDynamic, darkDynamic) => ValueListenableBuilder<bool>(
+        valueListenable: appDynamicColor,
+        builder: (context, useDynamic, _) => ValueListenableBuilder<ThemeMode>(
+          valueListenable: appThemeMode,
+          builder: (context, mode, _) => MaterialApp(
+            title: 'Grid & Vault',
+            theme: useDynamic && lightDynamic != null
+                ? buildThemeFromScheme(lightDynamic)
+                : _lightTheme,
+            darkTheme: useDynamic && darkDynamic != null
+                ? buildThemeFromScheme(darkDynamic)
+                : _darkTheme,
+            themeMode: mode,
+            home: const MyHomePage(title: 'Grid & Vault'),
+          ),
+        ),
       ),
     );
   }

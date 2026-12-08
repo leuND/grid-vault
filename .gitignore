@@ -50,3 +50,9 @@ app.*.map.json
 # Local notes & agent docs (kept locally, not pushed)
 docs/
 HANDOFF.md
+
+#Emulator
+/screenshots
+/linux
+/macos
+/windows
